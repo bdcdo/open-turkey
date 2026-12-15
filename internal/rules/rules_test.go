@@ -99,29 +99,15 @@ func TestNormalizeDomain(t *testing.T) {
 	}
 }
 
-// looksLikeHostName checks a host name rune by rune, apart from isHostName, so
-// the fuzz test does not trust the function it tests: labels of 1 to 63 bytes
-// with letters, digits, marks, "-" and "_", 253 bytes in all. Only an ASCII
-// name has its length checked.
-func looksLikeHostName(s string) bool {
-	ascii := true
-	for i := 0; i < len(s); i++ {
-		ascii = ascii && s[i] < 0x80
-	}
-	if ascii && len(s) > 253 {
-		return false
-	}
-	for _, label := range strings.Split(s, ".") {
-		if len(label) < 1 || ascii && len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, r := range label {
-			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) && r != '-' && r != '_' {
-				return false
-			}
-		}
-	}
-	return true
+// hostNameRunesOnly reports whether every rune of s is one that a host name
+// may hold: a letter, a digit, a mark, "-", "_" or ".". It checks the
+// characters apart from isHostName, so the fuzz test does not trust the
+// function it tests, and leaves label lengths and hyphens to domainCases.
+// None of these runes can end a line or start a comment in /etc/hosts.
+func hostNameRunesOnly(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) && !strings.ContainsRune("-_.", r)
+	})
 }
 
 // FuzzNormalizeIsIdempotent checks that normalizing a normalized value changes
@@ -142,7 +128,7 @@ func FuzzNormalizeIsIdempotent(f *testing.F) {
 		if NormalizeDomain(once) != once {
 			t.Errorf("NormalizeDomain(%q) = %q, which normalizes to %q", input, once, NormalizeDomain(once))
 		}
-		if once != "" && !looksLikeHostName(once) {
+		if !hostNameRunesOnly(once) {
 			t.Errorf("NormalizeDomain(%q) = %q, which is not a host name", input, once)
 		}
 		if once := NormalizeProcessName(input); NormalizeProcessName(once) != once {

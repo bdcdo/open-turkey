@@ -100,13 +100,14 @@ The CLI and the daemon open the same file from separate processes. Keep each ite
   migration never changes an activation or its lock, even if it leaves a block
   empty. A schema change adds a version and a test with a database saved at
   the previous one.
-- [x] Version 2 (`schemaVersion`, now 2) normalizes every site again with the
-  rule that keeps only host names, in every block, locked or not, deletes
-  those that become `""` and repeated rows, keeping the oldest, and creates
-  the unique index again. Like version 1, it never changes an activation or
-  its lock, even if it leaves a block empty. `migrations` holds one step per
-  version; a database at version 0 runs both and one at version 1 runs only
-  the second (`TestOpenDBMigratesVersion1Sites`).
+- [x] Version 2 (`schemaVersion`, now 2) keeps only host names as sites. The
+  migration is the same for every older version: it normalizes every site and
+  app again with the current `rules` functions, so a database at version 0 or
+  1 reaches version 2 in one pass, and a version that only changes those
+  functions needs no new migration code. At version 1 it deletes the sites
+  that become `""` and the repeats, keeping the oldest, and, as always, never
+  changes an activation or its lock, even if it leaves a block empty
+  (`TestOpenDBMigratesVersion1Sites`).
 
 Known limit:
 
