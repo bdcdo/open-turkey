@@ -24,6 +24,9 @@ Run `CGO_ENABLED=0 go build ./...` to build all packages and
   `start`, `stop`, `unlock` and `status` in `control.go`.
 - The four enforcement layers in `internal/blocker/` manage `/etc/hosts`,
   iptables, browser policies (Firefox, Chrome, Chromium and Brave) and process termination.
+  Firefox shares `policies.json` with other tools, so Open Turkey records the
+  `WebsiteFilter.Block` entries it adds in `/var/lib/open-turkey/firefox-policy-state.json`
+  and removes only those. It never rewrites an invalid or unreadable policy file.
 - The systemd service in `internal/daemon/` checks the layers every five seconds
   and reapplies missing rules after manual changes.
 - The SQLite database in `internal/db/` uses WAL mode and stores data in
