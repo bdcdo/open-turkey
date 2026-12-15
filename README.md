@@ -88,6 +88,14 @@ Activate with a lock:
 open-turkey start social-media --lock
 ```
 
+The unlock challenge has 300 random characters by default. Choose another length from 1 to 4000 with `--lock-chars`:
+
+```bash
+open-turkey start social-media --lock --lock-chars 500
+```
+
+The maximum keeps the challenge within the 4,095 characters a Linux terminal accepts on one line. If a block was locked by an older version with a length outside this range, `unlock` keeps the block locked and asks for 300 characters instead of a length of zero or less, or 4000 instead of a longer one.
+
 Show status:
 
 ```bash

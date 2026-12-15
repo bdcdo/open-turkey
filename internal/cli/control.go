@@ -29,6 +29,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/brunodcdo/open-turkey/internal/blocker"
@@ -51,8 +52,9 @@ import (
 //	open-turkey start social-media --lock --lock-chars 500
 //
 // The --lock flag prevents stop and requires the unlock typing challenge. The
-// --lock-chars flag sets the number of random characters. A longer challenge
-// takes more effort.
+// --lock-chars flag sets the number of random characters, from
+// lock.MinLockChars (1) to lock.MaxLockChars (4000), and requires --lock. A
+// longer challenge takes more effort.
 var startCmd = &cobra.Command{
 	Use:   "start <block>",
 	Short: "Activate a block",
@@ -72,6 +74,13 @@ var startCmd = &cobra.Command{
 		challengeLength, err := cmd.Flags().GetInt("lock-chars")
 		if err != nil {
 			return fmt.Errorf("could not read --lock-chars: %w", err)
+		}
+
+		// Without --lock the challenge length stays at zero. ActivateBlock
+		// checks the length before saving it.
+		lockChars, err := lockCharsToSave(useLock, cmd.Flags().Changed("lock-chars"), challengeLength)
+		if err != nil {
+			return err
 		}
 
 		// Step 1. Open SQLite using the openDB helper from block.go.
@@ -98,13 +107,7 @@ var startCmd = &cobra.Command{
 			return fmt.Errorf("block '%s' is already active", blockName)
 		}
 
-		// Step 4. Record activation in the database. Without --lock the
-		// challenge length stays at zero.
-		lockChars := 0
-		if useLock {
-			lockChars = challengeLength
-		}
-
+		// Step 4. Record activation in the database.
 		if err := database.ActivateBlock(blockName, useLock, lockChars); err != nil {
 			return err
 		}
@@ -231,9 +234,7 @@ var stopCmd = &cobra.Command{
 //
 //	open-turkey unlock <block>
 //
-// First verify that the block is active and locked. Generate a random string of
-// the length set at activation. The user must type it exactly. A match
-// deactivates the block and a mismatch leaves it in force.
+// It runs the typing challenge through unlockBlock.
 //
 // This is the only CLI command for deactivating a locked block. The task
 // deliberately takes time so the impulse to unlock can pass.
@@ -251,50 +252,19 @@ var unlockCmd = &cobra.Command{
 		}
 		defer database.Close()
 
-		// Step 2. Only active blocks can be unlocked.
-		active, err := database.IsBlockActive(blockName)
-		if err != nil {
-			return err
-		}
-		if !active {
-			return fmt.Errorf("block '%s' is inactive", blockName)
-		}
-
-		// Step 3. If the block is already unlocked, the user can simply run
-		// stop.
-		locked, err := database.IsBlockLocked(blockName)
-		if err != nil {
-			return err
-		}
-		if !locked {
-			return fmt.Errorf("block '%s' is unlocked. Use 'open-turkey stop' to deactivate it", blockName)
-		}
-
-		// Step 4. Read the challenge length saved in lock_chars at activation.
-		detail, err := database.GetBlock(blockName)
+		// Step 2. Run the challenge and deactivate the block if it succeeds.
+		unlocked, err := unlockBlock(database, blockName, os.Stdin, os.Stdout)
 		if err != nil {
 			return err
 		}
 
-		// Step 5. RunChallenge generates a random string, displays it, reads the
-		// user's input and compares each character. It returns true on success.
-		success, err := lock.RunChallenge(detail.LockChars)
-		if err != nil {
-			return fmt.Errorf("could not run the unlock challenge: %w", err)
-		}
-
-		// Step 6. Leave the lock in place if the challenge fails.
-		if !success {
+		// Step 3. Leave the lock in place if the challenge fails.
+		if !unlocked {
 			fmt.Println("Unlock failed. The block remains active and locked.")
 			os.Exit(1)
 		}
 
-		// Step 7. Deactivate the block after a successful challenge.
-		if err := database.DeactivateBlock(blockName); err != nil {
-			return err
-		}
-
-		// Step 8. Refresh or clear enforcement just as stop does.
+		// Step 4. Refresh or clear enforcement just as stop does.
 		if err := refreshEnforcement(database); err != nil {
 			return err
 		}
@@ -363,7 +333,7 @@ var statusCmd = &cobra.Command{
 			if detail.Active {
 				// For active blocks, include lock information when applicable.
 				if detail.Locked {
-					activeBlocks = append(activeBlocks, fmt.Sprintf("  %s [LOCKED - %d characters]", detail.Name, detail.LockChars))
+					activeBlocks = append(activeBlocks, fmt.Sprintf("  %s [LOCKED - %d characters]", detail.Name, lock.UsableLength(detail.LockChars)))
 				} else {
 					activeBlocks = append(activeBlocks, fmt.Sprintf("  %s", detail.Name))
 				}
@@ -411,6 +381,66 @@ var statusCmd = &cobra.Command{
 }
 
 // Helpers
+
+// lockCharsToSave returns the challenge length that start saves, zero for a
+// block without a lock. Rejecting --lock-chars without --lock avoids silently
+// ignoring the value.
+func lockCharsToSave(useLock, lockCharsSet bool, lockChars int) (int, error) {
+	if useLock {
+		return lockChars, nil
+	}
+	if lockCharsSet {
+		return 0, fmt.Errorf("--lock-chars requires --lock")
+	}
+	return 0, nil
+}
+
+// unlockBlock runs the typing challenge for an active, locked block and
+// deactivates it if the user types the challenge exactly. It returns false and
+// leaves the block active and locked after a mismatch.
+//
+// Versions before the length limits could save any --lock-chars value. Such a
+// value must not crash the challenge or make it impossible to complete, and it
+// must not release the block either. lock.UsableLength maps it to a valid
+// length, and a note tells the user about the change.
+func unlockBlock(database *db.DB, blockName string, in io.Reader, out io.Writer) (bool, error) {
+	// Only active blocks can be unlocked.
+	detail, err := database.GetBlock(blockName)
+	if err != nil {
+		return false, err
+	}
+	if !detail.Active {
+		return false, fmt.Errorf("block '%s' is inactive", blockName)
+	}
+
+	// If the block is already unlocked, the user can simply run stop.
+	if !detail.Locked {
+		return false, fmt.Errorf("block '%s' is unlocked. Use 'open-turkey stop' to deactivate it", blockName)
+	}
+
+	// Use the challenge length saved in lock_chars at activation.
+	length := lock.UsableLength(detail.LockChars)
+	if length != detail.LockChars {
+		fmt.Fprintf(out, "Note: the saved challenge length %d is outside the supported range of %d to %d characters. Using %d characters instead.\n",
+			detail.LockChars, lock.MinLockChars, lock.MaxLockChars, length)
+	}
+
+	// RunChallenge generates a random string, displays it, reads the user's
+	// input and compares each character. It returns true on success.
+	success, err := lock.RunChallenge(length, in, out)
+	if err != nil {
+		return false, fmt.Errorf("could not run the unlock challenge: %w", err)
+	}
+	if !success {
+		return false, nil
+	}
+
+	// Deactivate the block after a successful challenge.
+	if err := database.DeactivateBlock(blockName); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 // refreshEnforcement updates blocking after an edit or deactivation. The stop
 // and unlock commands share this logic.
@@ -487,7 +517,7 @@ func init() {
 	// Register the start flags. BoolP and IntP would also allow single-letter
 	// aliases. These flags use only long names.
 	startCmd.Flags().Bool("lock", false, "Lock the block (requires a typing challenge to unlock)")
-	startCmd.Flags().Int("lock-chars", lock.DefaultLockChars, "Number of characters in the unlock challenge")
+	startCmd.Flags().Int("lock-chars", lock.DefaultLockChars, fmt.Sprintf("Number of characters in the unlock challenge (%d-%d, requires --lock)", lock.MinLockChars, lock.MaxLockChars))
 
 	// Register the commands as children of the root command.
 	rootCmd.AddCommand(startCmd)

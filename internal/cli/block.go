@@ -22,6 +22,7 @@ import (
 
 	"github.com/brunodcdo/open-turkey/internal/blocker"
 	"github.com/brunodcdo/open-turkey/internal/db"
+	"github.com/brunodcdo/open-turkey/internal/lock"
 	"github.com/spf13/cobra"
 )
 
@@ -381,7 +382,7 @@ var blockInfoCmd = &cobra.Command{
 			if block.Locked {
 				// Show the challenge length so the user knows how much typing it
 				// takes to unlock the block.
-				fmt.Printf("Status: Active (locked - %d characters)\n", block.LockChars)
+				fmt.Printf("Status: Active (locked - %d characters)\n", lock.UsableLength(block.LockChars))
 			} else {
 				fmt.Printf("Status: Active\n")
 			}

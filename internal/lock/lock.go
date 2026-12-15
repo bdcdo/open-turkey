@@ -26,8 +26,8 @@ import (
 	"bufio"
 	"crypto/rand"
 	"fmt"
+	"io"
 	"math/big"
-	"os"
 	"strings"
 )
 
@@ -35,6 +35,42 @@ import (
 // characters. The design assumes roughly three to five minutes of typing, enough
 // time for an impulse to check Instagram to pass.
 const DefaultLockChars = 300
+
+// MinLockChars and MaxLockChars bound the challenge length. A challenge needs at
+// least one character, or an empty line would unlock the block. The maximum
+// stays below the 4,095 characters that the Linux terminal accepts on one line
+// in canonical mode, so even the longest challenge can be typed and read back
+// with one line of input. At this length the challenge takes about an hour to
+// type.
+const (
+	MinLockChars = 1
+	MaxLockChars = 4000
+)
+
+// ValidateLength reports whether a challenge of the given length can be
+// generated and typed. Check user input with it before saving a lock.
+func ValidateLength(length int) error {
+	if length < MinLockChars || length > MaxLockChars {
+		return fmt.Errorf("the unlock challenge must have between %d and %d characters, got %d", MinLockChars, MaxLockChars, length)
+	}
+	return nil
+}
+
+// UsableLength returns a valid challenge length for a length saved in the
+// database. Versions before the limits existed saved any --lock-chars value.
+// A value below the minimum falls back to the default, and a value above the
+// maximum becomes the maximum, the hardest challenge that can still be typed.
+// Either way the block stays locked until the user completes a challenge.
+func UsableLength(saved int) int {
+	switch {
+	case saved < MinLockChars:
+		return DefaultLockChars
+	case saved > MaxLockChars:
+		return MaxLockChars
+	default:
+		return saved
+	}
+}
 
 // charset mixes lowercase and uppercase letters, digits and symbols. Switching
 // between Shift, letters and numbers deliberately slows down typing.
@@ -54,6 +90,12 @@ const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!
 // The actual character set has 69 characters. A default challenge might start
 // with "aB3!kZ$m9Q..." and continue to 300 characters.
 func GenerateChallenge(length int) (string, error) {
+	// Reject lengths that would panic, produce an empty challenge or allocate
+	// more than anyone could type.
+	if err := ValidateLength(length); err != nil {
+		return "", err
+	}
+
 	// Convert the character count to the big.Int used by crypto/rand. Its
 	// cryptographic applications can require numbers hundreds of digits long.
 	charsetSize := big.NewInt(int64(len(charset)))
@@ -82,10 +124,11 @@ func GenerateChallenge(length int) (string, error) {
 }
 
 // RunChallenge runs the full typing challenge. It calls GenerateChallenge,
-// displays the result in 70-character lines and reads one line from standard
-// input. An exact match authorizes the unlock and returns true. On a mismatch,
-// show where the input differs to help with the next attempt and return false.
-func RunChallenge(length int) (bool, error) {
+// writes the result to out in 70-character lines and reads one line from in,
+// usually standard input and output. An exact match authorizes the unlock and
+// returns true. On a mismatch, show where the input differs to help with the
+// next attempt and return false.
+func RunChallenge(length int, in io.Reader, out io.Writer) (bool, error) {
 	// Step 1. Generate the challenge.
 	challenge, err := GenerateChallenge(length)
 	if err != nil {
@@ -94,22 +137,20 @@ func RunChallenge(length int) (bool, error) {
 
 	// Step 2. Wrap the display at 70 characters so users can follow a long
 	// challenge without tracking one 300-character line.
-	fmt.Println()
-	fmt.Println("=== UNLOCK CHALLENGE ===")
-	fmt.Println()
-	fmt.Printf("To unlock, type the following text exactly as shown (%d characters):\n", length)
-	fmt.Println()
-	fmt.Println(formatChallenge(challenge, 70))
-	fmt.Println()
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "=== UNLOCK CHALLENGE ===")
+	fmt.Fprintln(out)
+	fmt.Fprintf(out, "To unlock, type the following text exactly as shown (%d characters):\n", length)
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, formatChallenge(challenge, 70))
+	fmt.Fprintln(out)
 
 	// Step 3. Use bufio.Scanner to read the whole input line. A token reader
-	// like fmt.Scan would stop at the first space.
-	fmt.Print("Type the text above: ")
-	scanner := bufio.NewScanner(os.Stdin)
-
-	// Increase the scanner's default line limit of about 64 KiB to 1 MiB to
-	// accommodate long challenges.
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+	// like fmt.Scan would stop at the first space. The scanner's default line
+	// limit of 64 KiB is far above MaxLockChars. A longer line returns an error
+	// and leaves the block locked.
+	fmt.Fprint(out, "Type the text above: ")
+	scanner := bufio.NewScanner(in)
 
 	// Scan reads one line and returns false on error or end of input.
 	if !scanner.Scan() {
@@ -128,14 +169,14 @@ func RunChallenge(length int) (bool, error) {
 	// Step 4. Check for an exact match first.
 	if input == challenge {
 		// Step 5. Authorize the unlock.
-		fmt.Println()
-		fmt.Println("Challenge complete. Unlock authorized.")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Challenge complete. Unlock authorized.")
 		return true, nil
 	}
 
 	// Step 6. Locate the first mistake to help with the next attempt.
-	fmt.Println()
-	fmt.Println("Incorrect text. Unlock denied.")
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "Incorrect text. Unlock denied.")
 
 	// Compare characters up to the length of the shorter string.
 	minLen := len(input)
@@ -146,7 +187,7 @@ func RunChallenge(length int) (bool, error) {
 	for i := 0; i < minLen; i++ {
 		if input[i] != challenge[i] {
 			// Count positions from one in the user-facing message.
-			fmt.Printf("Mismatch at position %d: expected '%c', got '%c'\n", i+1, challenge[i], input[i])
+			fmt.Fprintf(out, "Mismatch at position %d: expected '%c', got '%c'\n", i+1, challenge[i], input[i])
 			return false, nil
 		}
 	}
@@ -154,9 +195,9 @@ func RunChallenge(length int) (bool, error) {
 	// One string is a prefix of the other. Report how many characters were
 	// entered and how many were required.
 	if len(input) < len(challenge) {
-		fmt.Printf("Too short. You entered %d characters, but the challenge requires %d.\n", len(input), len(challenge))
+		fmt.Fprintf(out, "Too short. You entered %d characters, but the challenge requires %d.\n", len(input), len(challenge))
 	} else {
-		fmt.Printf("Too long. You entered %d characters, but the challenge requires %d.\n", len(input), len(challenge))
+		fmt.Fprintf(out, "Too long. You entered %d characters, but the challenge requires %d.\n", len(input), len(challenge))
 	}
 
 	return false, nil
