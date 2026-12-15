@@ -591,8 +591,12 @@ func (d *DB) StopBlock(name string) error {
 		if err != nil {
 			return err
 		}
-		if detail.Locked {
+		switch {
+		case detail.Locked:
 			return fmt.Errorf("block '%s' is locked. Use 'open-turkey unlock' first", name)
+		case detail.Active:
+			// Another command started the block after the DELETE.
+			return fmt.Errorf("block '%s' was started again while stopping it. Run 'open-turkey stop' again", name)
 		}
 		return fmt.Errorf("block '%s' is inactive", name)
 	}
@@ -619,7 +623,14 @@ func (d *DB) DeactivateActivation(name string, activationID int) error {
 		return fmt.Errorf("could not verify deactivation of block '%s': %w", name, err)
 	}
 	if rowsAffected == 0 {
-		return fmt.Errorf("block '%s' was stopped or started again after it was checked, so it was not deactivated. Run 'open-turkey status' to see its current state", name)
+		active, err := d.IsBlockActive(name)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return fmt.Errorf("block '%s' was already deactivated by another command", name)
+		}
+		return fmt.Errorf("block '%s' was stopped and started again by another command. The new activation stays in effect", name)
 	}
 
 	return nil

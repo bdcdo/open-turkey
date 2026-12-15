@@ -209,6 +209,9 @@ func TestDeactivateActivationEndsOnlyTheCheckedActivation(t *testing.T) {
 	if err := d.DeactivateActivation(name, first.ActivationID); err != nil {
 		t.Fatal(err)
 	}
+	if err := d.DeactivateActivation(name, first.ActivationID); err == nil || !strings.Contains(err.Error(), "already deactivated") {
+		t.Fatalf("second deactivation returned %v", err)
+	}
 	if err := d.ActivateBlock(name, true, lock.MaxLockChars); err != nil {
 		t.Fatal(err)
 	}
