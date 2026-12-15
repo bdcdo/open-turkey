@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/brunodcdo/open-turkey/internal/blocker"
 	"github.com/brunodcdo/open-turkey/internal/lock"
 )
 
@@ -34,13 +35,6 @@ func TestLockedBlockRejectsEdits(t *testing.T) {
 		{"remove last site", true, func(d *DB) error { _, err := d.RemoveSites(name, []string{"instagram.com"}); return err }},
 		{"add apps", false, func(d *DB) error { _, err := d.AddApps(name, []string{"telegram", "slack"}); return err }},
 		{"remove last app", false, func(d *DB) error { _, err := d.RemoveApps(name, []string{"discord"}); return err }},
-		{"normalize a site", true, func(d *DB) error {
-			sites, err := d.GetAllSitesRaw()
-			if err != nil {
-				return err
-			}
-			return d.UpdateSiteDomain(sites[0].ID, "example.com")
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newTestDB(t)
@@ -288,5 +282,53 @@ func TestActivateBlockRejectsEmptyMissingAndActiveBlocks(t *testing.T) {
 	}
 	if detail, err := d.GetBlock("active"); err != nil || detail.Locked {
 		t.Fatalf("second activation changed the block: %+v, %v", detail, err)
+	}
+}
+
+// TestNormalizeSiteDomainsSkipsLockedBlocks normalizes the unlocked blocks,
+// whether active or not, and reports each locked block once.
+func TestNormalizeSiteDomainsSkipsLockedBlocks(t *testing.T) {
+	d := newTestDB(t)
+	for _, b := range []struct {
+		name  string
+		sites []string
+	}{
+		{"a locked", []string{"HTTPS://A.com/", "B.com", "c.com"}},
+		{"b active", []string{"https://d.com"}},
+		{"c inactive", []string{"E.com", "f.com"}},
+	} {
+		if err := d.CreateBlock(b.name); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.AddSites(b.name, b.sites); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.ActivateBlock("a locked", true, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ActivateBlock("b active", false, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, skipped, err := d.NormalizeSiteDomains(blocker.NormalizeDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated != 2 || !reflect.DeepEqual(skipped, []string{"a locked"}) {
+		t.Errorf("updated %d, skipped %+v", updated, skipped)
+	}
+	for name, want := range map[string][]string{
+		"a locked":   {"B.com", "HTTPS://A.com/", "c.com"},
+		"b active":   {"d.com"},
+		"c inactive": {"e.com", "f.com"},
+	} {
+		detail, err := d.GetBlock(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(detail.Sites, want) {
+			t.Errorf("block %q sites = %v, want %v", name, detail.Sites, want)
+		}
 	}
 }
