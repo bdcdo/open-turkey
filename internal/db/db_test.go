@@ -31,9 +31,9 @@ func TestLockedBlockRejectsEdits(t *testing.T) {
 		site bool
 		edit func(*DB) error
 	}{
-		{"add sites", true, func(d *DB) error { _, err := d.AddSites(name, []string{"example.com", "example.org"}); return err }},
+		{"add sites", true, func(d *DB) error { _, _, err := d.AddSites(name, []string{"example.com", "example.org"}); return err }},
 		{"remove last site", true, func(d *DB) error { _, err := d.RemoveSites(name, []string{"instagram.com"}); return err }},
-		{"add apps", false, func(d *DB) error { _, err := d.AddApps(name, []string{"telegram", "slack"}); return err }},
+		{"add apps", false, func(d *DB) error { _, _, err := d.AddApps(name, []string{"telegram", "slack"}); return err }},
 		{"remove last app", false, func(d *DB) error { _, err := d.RemoveApps(name, []string{"discord"}); return err }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -42,10 +42,10 @@ func TestLockedBlockRejectsEdits(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.site {
-				if _, err := d.AddSites(name, []string{"instagram.com"}); err != nil {
+				if _, _, err := d.AddSites(name, []string{"instagram.com"}); err != nil {
 					t.Fatal(err)
 				}
-			} else if _, err := d.AddApps(name, []string{"discord"}); err != nil {
+			} else if _, _, err := d.AddApps(name, []string{"discord"}); err != nil {
 				t.Fatal(err)
 			}
 			if err := d.ActivateBlock(name, true, 300); err != nil {
@@ -84,16 +84,16 @@ func TestActiveUnlockedBlockAllowsEdits(t *testing.T) {
 	if err := d.CreateBlock(name); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddSites(name, []string{"example.com"}); err != nil {
+	if _, _, err := d.AddSites(name, []string{"example.com"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.ActivateBlock(name, false, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddSites(name, []string{"example.org"}); err != nil {
+	if _, _, err := d.AddSites(name, []string{"example.org"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddApps(name, []string{"discord"}); err != nil {
+	if _, _, err := d.AddApps(name, []string{"discord"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.RemoveSites(name, []string{"example.org"}); err != nil {
@@ -123,7 +123,7 @@ func TestActivateBlockChecksChallengeLength(t *testing.T) {
 		if err := d.CreateBlock(name); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := d.AddSites(name, []string{"instagram.com"}); err != nil {
+		if _, _, err := d.AddSites(name, []string{"instagram.com"}); err != nil {
 			t.Fatal(err)
 		}
 		err := d.ActivateBlock(name, tc.locked, tc.lockChars)
@@ -146,10 +146,10 @@ func activeBlock(t *testing.T, d *DB, name string, locked bool) *BlockDetail {
 	if err := d.CreateBlock(name); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddSites(name, []string{"example.com"}); err != nil {
+	if _, _, err := d.AddSites(name, []string{"example.com"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddApps(name, []string{"discord"}); err != nil {
+	if _, _, err := d.AddApps(name, []string{"discord"}); err != nil {
 		t.Fatal(err)
 	}
 	lockChars := 0
@@ -257,7 +257,7 @@ func TestRemovingLastRuleDeactivatesBlock(t *testing.T) {
 	}
 
 	// Edits of an inactive block report that enforcement needs no refresh.
-	if active, err := d.AddSites(name, []string{"example.org"}); err != nil || active {
+	if _, active, err := d.AddSites(name, []string{"example.org"}); err != nil || active {
 		t.Fatalf("AddSites on an inactive block returned %v, %v", active, err)
 	}
 }
@@ -286,21 +286,23 @@ func TestActivateBlockRejectsEmptyMissingAndActiveBlocks(t *testing.T) {
 }
 
 // TestNormalizeSiteDomainsSkipsLockedBlocks normalizes the unlocked blocks,
-// whether active or not, and reports each locked block once.
+// whether active or not, merges a site into the normalized domain its block
+// already has, and reports each locked block once. A locked block keeps even
+// a site that names no host.
 func TestNormalizeSiteDomainsSkipsLockedBlocks(t *testing.T) {
 	d := newTestDB(t)
 	for _, b := range []struct {
 		name  string
 		sites []string
 	}{
-		{"a locked", []string{"HTTPS://A.com/", "B.com", "c.com"}},
+		{"a locked", []string{"HTTPS://A.com/", "B.com", "c.com", "https://"}},
 		{"b active", []string{"https://d.com"}},
-		{"c inactive", []string{"E.com", "f.com"}},
+		{"c inactive", []string{"E.com", "f.com", "https://F.com/"}},
 	} {
 		if err := d.CreateBlock(b.name); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := d.AddSites(b.name, b.sites); err != nil {
+		if _, _, err := d.AddSites(b.name, b.sites); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -311,15 +313,15 @@ func TestNormalizeSiteDomainsSkipsLockedBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	updated, skipped, err := d.NormalizeSiteDomains(blocker.NormalizeDomain)
+	report, err := d.NormalizeSiteDomains(blocker.NormalizeDomain)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated != 2 || !reflect.DeepEqual(skipped, []string{"a locked"}) {
-		t.Errorf("updated %d, skipped %+v", updated, skipped)
+	if want := (SiteNormalization{Updated: 2, Merged: 1, Skipped: []string{"a locked"}}); !reflect.DeepEqual(report, want) {
+		t.Errorf("report = %+v, want %+v", report, want)
 	}
 	for name, want := range map[string][]string{
-		"a locked":   {"B.com", "HTTPS://A.com/", "c.com"},
+		"a locked":   {"B.com", "HTTPS://A.com/", "c.com", "https://"},
 		"b active":   {"d.com"},
 		"c inactive": {"e.com", "f.com"},
 	} {
@@ -355,16 +357,16 @@ func TestListBlocksStatusesAndActiveEnforcement(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := d.AddSites("social", []string{"instagram.com", "reddit.com", "x.com"}); err != nil {
+	if _, _, err := d.AddSites("social", []string{"instagram.com", "reddit.com", "x.com"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddApps("social", []string{"discord", "telegram"}); err != nil {
+	if _, _, err := d.AddApps("social", []string{"discord", "telegram"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddSites("games", []string{"reddit.com", "steam.com"}); err != nil {
+	if _, _, err := d.AddSites("games", []string{"reddit.com", "steam.com"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddApps("games", []string{"steam", "discord"}); err != nil {
+	if _, _, err := d.AddApps("games", []string{"steam", "discord"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -422,5 +424,112 @@ func TestListBlocksStatusesAndActiveEnforcement(t *testing.T) {
 	}
 	if !reflect.DeepEqual(apps, wantApps) {
 		t.Fatalf("apps = %v, want %v", apps, wantApps)
+	}
+}
+
+// TestOpenDBMergesDuplicateRules opens a database saved before the unique
+// indexes, in which a locked active block and an inactive block hold repeated
+// sites and apps. OpenDB keeps one row per value and block, leaves the
+// activation and its lock as they were, so the same sites and apps stay
+// blocked, and adds the unique indexes. Opening the database again changes
+// nothing.
+func TestOpenDBMergesDuplicateRules(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	d, err := OpenDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Remove the unique indexes to get the schema of older databases.
+	if _, err := d.conn.Exec(`
+		DROP INDEX idx_sites_block_domain;
+		DROP INDEX idx_apps_block_process;
+		INSERT INTO blocks (id, name) VALUES (1, 'locked'), (2, 'open');
+		INSERT INTO sites (block_id, domain) VALUES
+			(1, 'a.com'), (1, 'a.com'), (1, 'b.com'), (1, 'a.com'),
+			(2, 'a.com'), (2, 'c.com'), (2, 'c.com');
+		INSERT INTO apps (block_id, process_name) VALUES
+			(1, 'discord'), (1, 'discord'),
+			(2, 'steam'), (2, 'Steam'), (2, 'steam');
+		INSERT INTO active_blocks (block_id, locked, lock_chars) VALUES (1, 1, 300);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]*BlockDetail{
+		"locked": {Sites: []string{"a.com", "b.com"}, Apps: []string{"discord"}, Active: true, ActivationID: 1, Locked: true, LockChars: 300},
+		"open":   {Sites: []string{"a.com", "c.com"}, Apps: []string{"Steam", "steam"}},
+	}
+	for open := 1; open <= 2; open++ {
+		d, err = OpenDB(path)
+		if err != nil {
+			t.Fatalf("open %d: %v", open, err)
+		}
+		for name, w := range want {
+			detail, err := d.GetBlock(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(detail.Sites, w.Sites) || !reflect.DeepEqual(detail.Apps, w.Apps) ||
+				detail.Active != w.Active || detail.ActivationID != w.ActivationID ||
+				detail.Locked != w.Locked || detail.LockChars != w.LockChars {
+				t.Errorf("open %d: block %q = %+v, want %+v", open, name, detail, w)
+			}
+		}
+
+		// The locked block still blocks exactly what it blocked before.
+		_, domains, apps, err := d.GetActiveEnforcement()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(domains, []string{"a.com", "b.com"}) || !reflect.DeepEqual(apps, []string{"discord"}) {
+			t.Errorf("open %d: enforcing %v and %v", open, domains, apps)
+		}
+		if open == 2 {
+			break
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer d.Close()
+
+	// The unique indexes reject a repeated row even from a writer that does not
+	// go through AddSites or AddApps.
+	for _, insert := range []string{
+		"INSERT INTO sites (block_id, domain) VALUES (1, 'a.com')",
+		"INSERT INTO apps (block_id, process_name) VALUES (2, 'steam')",
+	} {
+		if _, err := d.conn.Exec(insert); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+			t.Errorf("%s returned %v, want a UNIQUE constraint error", insert, err)
+		}
+	}
+}
+
+// TestAddReportsExistingRules adds values the block already has, including a
+// value repeated in one call. Each is saved once and reported as existing.
+func TestAddReportsExistingRules(t *testing.T) {
+	d := newTestDB(t)
+	const name = "work"
+	if err := d.CreateBlock(name); err != nil {
+		t.Fatal(err)
+	}
+	if existing, _, err := d.AddSites(name, []string{"a.com", "b.com", "a.com"}); err != nil || !reflect.DeepEqual(existing, []string{"a.com"}) {
+		t.Fatalf("AddSites returned %v, %v", existing, err)
+	}
+	if existing, _, err := d.AddSites(name, []string{"c.com", "b.com"}); err != nil || !reflect.DeepEqual(existing, []string{"b.com"}) {
+		t.Fatalf("AddSites returned %v, %v", existing, err)
+	}
+	if existing, _, err := d.AddApps(name, []string{"discord", "discord"}); err != nil || !reflect.DeepEqual(existing, []string{"discord"}) {
+		t.Fatalf("AddApps returned %v, %v", existing, err)
+	}
+	detail, err := d.GetBlock(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(detail.Sites, []string{"a.com", "b.com", "c.com"}) || !reflect.DeepEqual(detail.Apps, []string{"discord"}) {
+		t.Errorf("block holds %v and %v", detail.Sites, detail.Apps)
 	}
 }

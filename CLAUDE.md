@@ -31,9 +31,18 @@ Run `CGO_ENABLED=0 go build ./...` to build all packages and
   and reapplies missing rules after manual changes.
 - The SQLite database in `internal/db/` uses WAL mode and stores data in
   `/var/lib/open-turkey/open-turkey.db`. See [Database access](#database-access).
+- `add-site`, `remove-site`, `add-app` and `remove-app` normalize their
+  arguments (domains with `NormalizeDomain`, process names by trimming spaces),
+  drop repeats and reject an argument that is empty after normalization, such
+  as `https://`, with an error that quotes it. No enforcement layer can block an
+  empty value. `add-site` and `add-app` skip values the block already has and
+  list them.
 - `cmd/fix-domains` normalizes domains saved before `add-site` normalized them.
-  Every enforcement layer normalizes domains again, so active blocks need no
-  refresh and the sites of a skipped locked block stay blocked.
+  It deletes a site whose normalized domain its block already has, and a site
+  that names no host, which every layer skips. It warns for each of the latter
+  and stops an active block this leaves empty. Every enforcement layer
+  normalizes domains again, so active blocks need no refresh and the sites of a
+  skipped locked block stay blocked.
 - The typing challenge in `internal/lock/` discourages impulsive deactivation.
   A block started with `--lock` must be unlocked before it can be edited or stopped.
   Its length must be from `MinLockChars` (1) to `MaxLockChars` (4000), below the
@@ -70,6 +79,12 @@ processes. Keep each item below true, and keep a test for it in
 - [x] `fix-domains` skips each locked block with one warning instead of
   stopping at the first one, normalizes the rest in one transaction, reports
   the counts and closes the database before it exits.
+- [x] A block holds each site and app once. The unique indexes
+  `idx_sites_block_domain` and `idx_apps_block_process` enforce it for every
+  writer. When an index is missing, `OpenDB` deletes the repeated rows of
+  older databases, keeping the oldest, and creates both in one transaction.
+  This never changes what a block, locked or not, blocks. Process names
+  match exactly, so `Steam` and `steam` are two rows.
 
 Known limits:
 

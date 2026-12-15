@@ -291,19 +291,24 @@ func chromiumFilters(domains []string) []string {
 	return filters
 }
 
-// NormalizeDomain extracts a lowercase host from a domain or URL.
+// NormalizeDomain extracts a lowercase host from a domain or URL. It returns ""
+// when the input names no host, for example "https://", "/", a URL that does
+// not parse or blank input.
 func NormalizeDomain(input string) string {
 	s := strings.TrimSpace(strings.ToLower(input))
 	if s == "" {
 		return ""
 	}
 
-	// Extract the host from a full URL.
+	// Extract the host from a full URL. A URL without a host, such as
+	// "https://", or one that does not parse, such as "https://exa mple.com",
+	// names nothing to block.
 	if strings.Contains(s, "://") {
 		u, err := url.Parse(s)
-		if err == nil && u != nil && u.Host != "" {
-			s = u.Host
+		if err != nil || u.Host == "" {
+			return ""
 		}
+		s = u.Host
 	}
 
 	// Strip any path, for example in "example.com/foo".
