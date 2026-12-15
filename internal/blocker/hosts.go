@@ -94,6 +94,9 @@ func ApplyHosts(domains []string) error {
 
 	for _, domain := range domains {
 		// Normalize inputs such as "https://example.com/" and "example.com/".
+		// NormalizeDomain returns a host name or "", never a value with a
+		// space, a newline or "#", so no domain can add a line or a comment
+		// to the file.
 		domain = rules.NormalizeDomain(domain)
 		if domain == "" {
 			continue

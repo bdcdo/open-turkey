@@ -126,24 +126,38 @@ CREATE TABLE IF NOT EXISTS active_blocks (
 // schemaVersion is the version that migrate brings a database to. SQLite keeps
 // it in the file header as user_version, which starts at 0 in a new file and
 // in every database saved before this versioning.
-//
-// Version 1 holds every site and app once per block, in the form that
-// rules.NormalizeDomain or rules.NormalizeProcessName gives, under the unique
-// indexes idx_sites_block_domain and idx_apps_block_process.
-const schemaVersion = 1
+const schemaVersion = len(migrations)
 
-// uniqueRules finishes version 1 once every value is normalized. It deletes the
-// values that name nothing to block, keeps the oldest row of each repeated
-// value and creates the unique indexes. They start with block_id, so they also
-// serve the lookups by block that the older single-column indexes served.
-const uniqueRules = `
-DELETE FROM sites WHERE domain = '';
-DELETE FROM apps  WHERE process_name = '';
-DELETE FROM sites WHERE id NOT IN (SELECT MIN(id) FROM sites GROUP BY block_id, domain);
-DELETE FROM apps  WHERE id NOT IN (SELECT MIN(id) FROM apps  GROUP BY block_id, process_name);
-CREATE UNIQUE INDEX idx_sites_block_domain  ON sites(block_id, domain);
-CREATE UNIQUE INDEX idx_apps_block_process ON apps(block_id, process_name);
-`
+// migrations[v] brings a database from version v to v+1. Each step normalizes
+// with the rules functions of this code, not those of the version that added
+// it, so a database at version 0 already leaves the first step in the form of
+// the last one, and the later steps change nothing in it.
+var migrations = [...]func(*sql.Tx) error{
+	// Version 1 holds every site and app once per block, in the form that
+	// rules.NormalizeDomain or rules.NormalizeProcessName gives, under the
+	// unique indexes idx_sites_block_domain and idx_apps_block_process. They
+	// start with block_id, so they also serve the lookups by block that the
+	// older single-column indexes served.
+	func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`
+			DROP INDEX IF EXISTS idx_sites_block_id;
+			DROP INDEX IF EXISTS idx_apps_block_id;
+		`); err != nil {
+			return fmt.Errorf("could not drop the indexes: %w", err)
+		}
+		if err := renormalize(tx, "sites", "domain", "idx_sites_block_domain", rules.NormalizeDomain); err != nil {
+			return err
+		}
+		return renormalize(tx, "apps", "process_name", "idx_apps_block_process", rules.NormalizeProcessName)
+	},
+	// Version 2 holds only host names. Version 1 saved sites such as
+	// "example.com?ref=x", ".example.com", "[::1]:80" and values with a space
+	// or a newline, which rules.NormalizeDomain now turns into a host name or
+	// into "".
+	func(tx *sql.Tx) error {
+		return renormalize(tx, "sites", "domain", "idx_sites_block_domain", rules.NormalizeDomain)
+	},
+}
 
 // Opening and closing the database
 
@@ -210,17 +224,18 @@ func openDB(dbPath string, busyTimeout time.Duration) (*DB, error) {
 	return &DB{conn: conn}, nil
 }
 
-// migrate brings a database below schemaVersion up to it in one transaction.
-// Reading user_version takes no lock, so opening a migrated database only
-// reads and never waits for another writer. The version is read again inside
-// the transaction, in case another process migrated the file in between.
+// migrate brings a database below schemaVersion up to it in one transaction,
+// running each step of migrations from its version on. Reading user_version
+// takes no lock, so opening a migrated database only reads and never waits for
+// another writer. The version is read again inside the transaction, in case
+// another process migrated the file in between.
 //
 // Every enforcement layer normalizes each value again with the same rules
 // functions and skips a blank one, so with these functions every block, locked
 // or not, blocks the same sites and apps before and after the migration. Only
 // values that the older rules turned into hosts no layer could block, such as
-// "2001:db8:", are deleted. It never changes an activation or its lock, even
-// when a block is left empty.
+// "2001:db8:" or "a.com\n6.6.6.6 bank.com", are deleted. It never changes an
+// activation or its lock, even when a block is left empty.
 //
 // user_version is not a connection setting, which openDB passes in the
 // connection string. SQLite stores it in the file header, so setting it inside
@@ -235,28 +250,14 @@ func migrate(conn *sql.DB) error {
 		return fmt.Errorf("could not start transaction: %w", err)
 	}
 	defer tx.Rollback()
-	if version, err := userVersion(tx.QueryRow); err != nil || version >= schemaVersion {
+	version, err := userVersion(tx.QueryRow)
+	if err != nil {
 		return err
 	}
-	// Normalizing can make a value repeat another row of its block until the
-	// repeats are deleted, so the unique indexes are created again afterwards.
-	// The unique indexes replace the single-column ones of older databases.
-	if _, err := tx.Exec(`
-		DROP INDEX IF EXISTS idx_sites_block_domain;
-		DROP INDEX IF EXISTS idx_apps_block_process;
-		DROP INDEX IF EXISTS idx_sites_block_id;
-		DROP INDEX IF EXISTS idx_apps_block_id;
-	`); err != nil {
-		return fmt.Errorf("could not drop the indexes: %w", err)
-	}
-	if err := normalizeColumn(tx, "sites", "domain", rules.NormalizeDomain); err != nil {
-		return err
-	}
-	if err := normalizeColumn(tx, "apps", "process_name", rules.NormalizeProcessName); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(uniqueRules); err != nil {
-		return fmt.Errorf("could not merge repeated sites and apps: %w", err)
+	for ; version < schemaVersion; version++ {
+		if err := migrations[version](tx); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
 		return fmt.Errorf("could not save the database version: %w", err)
@@ -277,10 +278,18 @@ func userVersion(queryRow func(string, ...any) *sql.Row) (int, error) {
 	return version, nil
 }
 
-// normalizeColumn saves each value of column in table as normalize(value). It
-// reads every row before writing, so no statement runs while the query over
+// renormalize saves each value of column in table as normalize(value), deletes
+// the values that are then blank, which name nothing to block, and keeps the
+// oldest row of each value repeated in a block. Normalizing can make a value
+// repeat another row of its block until the repeats are deleted, so the unique
+// index on (block_id, column) is dropped first and created again at the end.
+//
+// It reads every row before writing, so no statement runs while the query over
 // the same table is still open.
-func normalizeColumn(tx *sql.Tx, table, column string, normalize func(string) string) error {
+func renormalize(tx *sql.Tx, table, column, index string, normalize func(string) string) error {
+	if _, err := tx.Exec("DROP INDEX IF EXISTS " + index); err != nil {
+		return fmt.Errorf("could not drop the index %s: %w", index, err)
+	}
 	rows, err := tx.Query(fmt.Sprintf("SELECT id, %s FROM %s", column, table))
 	if err != nil {
 		return fmt.Errorf("could not read %s: %w", table, err)
@@ -309,6 +318,14 @@ func normalizeColumn(tx *sql.Tx, table, column string, normalize func(string) st
 		if _, err := tx.Exec(fmt.Sprintf("UPDATE %s SET %s = ? WHERE id = ?", table, column), r.value, r.id); err != nil {
 			return fmt.Errorf("could not normalize %s: %w", table, err)
 		}
+	}
+
+	if _, err := tx.Exec(fmt.Sprintf(`
+		DELETE FROM %[1]s WHERE %[2]s = '';
+		DELETE FROM %[1]s WHERE id NOT IN (SELECT MIN(id) FROM %[1]s GROUP BY block_id, %[2]s);
+		CREATE UNIQUE INDEX %[3]s ON %[1]s(block_id, %[2]s);
+	`, table, column, index)); err != nil {
+		return fmt.Errorf("could not merge repeated %s: %w", table, err)
 	}
 	return nil
 }
