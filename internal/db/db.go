@@ -383,10 +383,10 @@ func (d *DB) RemoveApps(blockName string, processNames []string) (active bool, e
 // the activation that was checked, never a later one.
 func deactivateIfEmpty(tx *sql.Tx, blockID int) error {
 	_, err := tx.Exec(`
-		DELETE FROM active_blocks WHERE block_id = ?
-		AND NOT EXISTS (SELECT 1 FROM sites WHERE block_id = ?)
-		AND NOT EXISTS (SELECT 1 FROM apps WHERE block_id = ?)
-	`, blockID, blockID, blockID)
+		DELETE FROM active_blocks WHERE block_id = ?1
+		AND NOT EXISTS (SELECT 1 FROM sites WHERE block_id = ?1)
+		AND NOT EXISTS (SELECT 1 FROM apps WHERE block_id = ?1)
+	`, blockID)
 	if err != nil {
 		return fmt.Errorf("could not deactivate the empty block: %w", err)
 	}
@@ -565,11 +565,6 @@ func (d *DB) ActivateBlock(name string, locked bool, lockChars int) error {
 	return nil
 }
 
-// Deactivation removes a row from active_blocks. Each way to deactivate puts
-// its condition in the DELETE itself, so a command never ends an activation it
-// did not check. Removing the last site or app deactivates the block inside
-// that edit's transaction (deactivateIfEmpty).
-
 // StopBlock deactivates an unlocked block. The lock check is part of the
 // DELETE, so a block that a concurrent start locked stays active and locked.
 func (d *DB) StopBlock(name string) error {
@@ -610,6 +605,7 @@ func (d *DB) StopBlock(name string) error {
 // that row no longer exists, nothing is deactivated and the newer activation,
 // with its own lock, stays in effect.
 func (d *DB) DeactivateActivation(name string, activationID int) error {
+	// The block check keeps an ID from another block from ending this one.
 	result, err := d.conn.Exec(`
 		DELETE FROM active_blocks WHERE id = ?
 		AND block_id = (SELECT id FROM blocks WHERE name = ?)

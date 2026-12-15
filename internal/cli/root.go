@@ -27,7 +27,8 @@ import (
 // Execute prints errors itself, so Cobra must not print them a second time.
 // Cobra still shows the usage for a wrong argument or flag, which it checks
 // before PersistentPreRun. A command that fails while running gets only the
-// error message.
+// error message. A subcommand that defines its own PersistentPreRun replaces
+// this one and must set SilenceUsage itself.
 var rootCmd = &cobra.Command{
 	Use:           "open-turkey",
 	Short:         "Block distracting websites and apps on Linux from the command line",

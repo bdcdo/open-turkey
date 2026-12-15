@@ -92,8 +92,7 @@ var startCmd = &cobra.Command{
 		defer database.Close()
 
 		// Step 2. Record activation in the database. ActivateBlock rejects a
-		// missing, empty or already active block in the same statement that
-		// saves the activation.
+		// missing, empty or already active block.
 		if err := database.ActivateBlock(blockName, useLock, lockChars); err != nil {
 			return err
 		}
@@ -180,9 +179,7 @@ var stopCmd = &cobra.Command{
 		defer database.Close()
 
 		// Step 2. Deactivate the block in the database. StopBlock refuses an
-		// inactive or locked block in the same statement that deactivates it,
-		// so stop cannot bypass the typing challenge of a lock set by a
-		// concurrent start.
+		// inactive or locked block, so stop cannot bypass the typing challenge.
 		if err := database.StopBlock(blockName); err != nil {
 			return err
 		}

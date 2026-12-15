@@ -162,8 +162,6 @@ var blockRemoveSiteCmd = &cobra.Command{
 			domains[i] = blocker.NormalizeDomain(d)
 		}
 
-		// RemoveSites deactivates the block if it has no sites or apps left.
-		// Refreshing enforcement then clears its rules.
 		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveSites(name, domains) }); err != nil {
 			return err
 		}
@@ -211,7 +209,6 @@ var blockRemoveAppCmd = &cobra.Command{
 		name := args[0]
 		processNames := args[1:]
 
-		// Like remove-site, this deactivates a block left without rules.
 		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveApps(name, processNames) }); err != nil {
 			return err
 		}
