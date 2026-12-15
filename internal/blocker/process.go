@@ -114,6 +114,13 @@ func KillBlocked(processNames []string) (int, error) {
 	return killed, nil
 }
 
+// NormalizeProcessName returns the form of a process name that blocking
+// compares: lowercase, without surrounding whitespace, which no process name
+// has. It returns "" for a blank name.
+func NormalizeProcessName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
 func normalizeProcessTargets(processNames []string) [][]byte {
 	if len(processNames) == 0 {
 		return nil
@@ -121,10 +128,10 @@ func normalizeProcessTargets(processNames []string) [][]byte {
 	seen := make(map[string]struct{}, len(processNames))
 	targets := make([][]byte, 0, len(processNames))
 	for _, name := range processNames {
-		if name == "" {
+		lower := NormalizeProcessName(name)
+		if lower == "" {
 			continue
 		}
-		lower := strings.ToLower(name)
 		if _, dup := seen[lower]; dup {
 			continue
 		}

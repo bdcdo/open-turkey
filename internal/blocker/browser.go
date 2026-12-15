@@ -54,6 +54,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -291,6 +292,10 @@ func chromiumFilters(domains []string) []string {
 	return filters
 }
 
+// urlScheme matches a lowercase input that starts with a URL scheme and "://",
+// such as "https://".
+var urlScheme = regexp.MustCompile(`^[a-z][a-z0-9+.-]*://`)
+
 // NormalizeDomain extracts a lowercase host from a domain or URL. It returns ""
 // when the input names no host, for example "https://", "/", a URL that does
 // not parse or blank input.
@@ -304,7 +309,7 @@ func NormalizeDomain(input string) string {
 	// "https://", or one that does not parse, such as "https://exa mple.com",
 	// names nothing to block. A "://" later in the input, as in
 	// "example.com/?next=https://x.com", does not start a URL.
-	if startsWithScheme(s) {
+	if urlScheme.MatchString(s) {
 		u, err := url.Parse(s)
 		if err != nil || u.Host == "" {
 			return ""
@@ -328,24 +333,6 @@ func NormalizeDomain(input string) string {
 	}
 
 	return s
-}
-
-// startsWithScheme reports whether the lowercase s starts with a URL scheme
-// followed by "://", for example "https://". A scheme is a letter followed by
-// letters, digits, "+", "-" or ".".
-func startsWithScheme(s string) bool {
-	end := strings.Index(s, "://")
-	if end <= 0 {
-		return false
-	}
-	for i, c := range s[:end] {
-		letter := c >= 'a' && c <= 'z'
-		other := c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'
-		if !letter && (i == 0 || !other) {
-			return false
-		}
-	}
-	return true
 }
 
 // Firefox policy management

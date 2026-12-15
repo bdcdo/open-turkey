@@ -127,27 +127,22 @@ CREATE TABLE IF NOT EXISTS active_blocks (
 // would reject, and may hold process names with capitals. The process layer
 // compares names in lowercase, so it treats "Steam" and "steam" as one app.
 //
-// The first two statements delete blank sites and apps, which older versions
-// saved and remove-site and remove-app now reject. The process layer and the
-// other layers skip a blank value or match it against nothing a user meant.
-// The next two keep the oldest row of each repeated value, comparing process
-// names in lowercase and without surrounding whitespace, and the UPDATE saves
-// the remaining names in that form, the one add-app saves. A block, locked or
-// not, therefore still blocks the same sites and apps, except that a process
-// name saved with surrounding spaces now matches that process. The activation
-// and lock of a block are never changed, even if it is left empty.
+// The migration saves process names as blocker.NormalizeProcessName does,
+// deletes the blank sites and apps that older versions saved and that the
+// remove commands now reject, and keeps the oldest row of each repeated value.
+// Every layer skips or normalizes these values the same way, so a block,
+// locked or not, still blocks the same sites and apps. The activation and lock
+// of a block are never changed, even if it is left empty.
 // The unique indexes start with block_id, so they also serve the lookups by
 // block that the older single-column indexes served, and those are dropped.
 // Every statement is idempotent, and openDB runs them only while a unique
 // index is missing.
 const uniqueRules = `
+UPDATE apps SET process_name = lower(trim(process_name, ' ' || char(9, 10, 13)));
+DELETE FROM apps  WHERE process_name = '';
 DELETE FROM sites WHERE trim(domain, ' ' || char(9, 10, 13)) = '';
-DELETE FROM apps  WHERE trim(process_name, ' ' || char(9, 10, 13)) = '';
 DELETE FROM sites WHERE id NOT IN (SELECT MIN(id) FROM sites GROUP BY block_id, domain);
-DELETE FROM apps  WHERE id NOT IN (
-    SELECT MIN(id) FROM apps GROUP BY block_id, lower(trim(process_name, ' ' || char(9, 10, 13))));
-UPDATE apps SET process_name = lower(trim(process_name, ' ' || char(9, 10, 13)))
-    WHERE process_name != lower(trim(process_name, ' ' || char(9, 10, 13)));
+DELETE FROM apps  WHERE id NOT IN (SELECT MIN(id) FROM apps  GROUP BY block_id, process_name);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sites_block_domain  ON sites(block_id, domain);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_apps_block_process ON apps(block_id, process_name);
 DROP INDEX IF EXISTS idx_sites_block_id;
@@ -366,54 +361,17 @@ func rowsChanged(result sql.Result, err error) (int64, error) {
 // missing, the operation returns an error and rolls back the batch. An active
 // block left with no sites or apps is deactivated in the same transaction.
 func (d *DB) RemoveSites(blockName string, domains []string) (active bool, err error) {
-	tx, err := d.conn.Begin()
-	if err != nil {
-		return false, fmt.Errorf("could not start transaction: %w", err)
-	}
-	defer tx.Rollback()
-
-	blockID, active, err := editableBlockID(tx, blockName)
-	if err != nil {
-		return false, err
-	}
-
-	stmt, err := tx.Prepare("DELETE FROM sites WHERE block_id = ? AND domain = ?")
-	if err != nil {
-		return false, fmt.Errorf("could not prepare site removal: %w", err)
-	}
-	defer stmt.Close()
-
-	for _, domain := range domains {
-		result, err := stmt.Exec(blockID, domain)
-		if err != nil {
-			return false, fmt.Errorf("could not remove domain '%s' from block '%s': %w", domain, blockName, err)
-		}
-		rowsAffected, err := result.RowsAffected()
-		if err != nil {
-			return false, fmt.Errorf("could not verify removal of domain '%s': %w", domain, err)
-		}
-		if rowsAffected == 0 {
-			return false, fmt.Errorf("domain '%s' was not found in block '%s'", domain, blockName)
-		}
-	}
-
-	if active {
-		if _, err := deactivateIfEmpty(tx, blockID); err != nil {
-			return false, err
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("could not save site removals for block '%s': %w", blockName, err)
-	}
-
-	return active, nil
+	return d.removeRules(blockName, domains, "domain", "DELETE FROM sites WHERE block_id = ? AND domain = ?")
 }
 
-// RemoveApps removes process names from an existing block. If a requested
-// process is missing, the operation returns an error and rolls back the batch.
-// Like RemoveSites, it deactivates an active block left with no sites or apps.
+// RemoveApps removes process names from an existing block, like RemoveSites.
 func (d *DB) RemoveApps(blockName string, processNames []string) (active bool, err error) {
+	return d.removeRules(blockName, processNames, "process", "DELETE FROM apps WHERE block_id = ? AND process_name = ?")
+}
+
+// removeRules runs remove for each value in one transaction and fails if a
+// value is not in the block.
+func (d *DB) removeRules(blockName string, values []string, kind, remove string) (active bool, err error) {
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return false, fmt.Errorf("could not start transaction: %w", err)
@@ -425,23 +383,19 @@ func (d *DB) RemoveApps(blockName string, processNames []string) (active bool, e
 		return false, err
 	}
 
-	stmt, err := tx.Prepare("DELETE FROM apps WHERE block_id = ? AND process_name = ?")
+	stmt, err := tx.Prepare(remove)
 	if err != nil {
-		return false, fmt.Errorf("could not prepare app removal: %w", err)
+		return false, fmt.Errorf("could not prepare %s removal: %w", kind, err)
 	}
 	defer stmt.Close()
 
-	for _, name := range processNames {
-		result, err := stmt.Exec(blockID, name)
+	for _, value := range values {
+		removed, err := rowsChanged(stmt.Exec(blockID, value))
 		if err != nil {
-			return false, fmt.Errorf("could not remove process '%s' from block '%s': %w", name, blockName, err)
+			return false, fmt.Errorf("could not remove %s '%s' from block '%s': %w", kind, value, blockName, err)
 		}
-		rowsAffected, err := result.RowsAffected()
-		if err != nil {
-			return false, fmt.Errorf("could not verify removal of process '%s': %w", name, err)
-		}
-		if rowsAffected == 0 {
-			return false, fmt.Errorf("process '%s' was not found in block '%s'", name, blockName)
+		if removed == 0 {
+			return false, fmt.Errorf("%s '%s' was not found in block '%s'", kind, value, blockName)
 		}
 	}
 
@@ -452,7 +406,7 @@ func (d *DB) RemoveApps(blockName string, processNames []string) (active bool, e
 	}
 
 	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("could not save app removals for block '%s': %w", blockName, err)
+		return false, fmt.Errorf("could not save the edit of block '%s': %w", blockName, err)
 	}
 
 	return active, nil
@@ -972,35 +926,34 @@ func (d *DB) NormalizeSiteDomains(normalize func(string) string) (SiteNormalizat
 			continue
 		}
 
-		if normalized == "" {
-			if _, err := tx.Exec("DELETE FROM sites WHERE id = ?", s.id); err != nil {
-				return report, fmt.Errorf("could not remove site '%s' from block '%s': %w", s.Domain, s.Block, err)
-			}
-			report.Invalid = append(report.Invalid, s.Site)
-			stopped, err := deactivateIfEmpty(tx, s.blockID)
+		if normalized != "" {
+			// The update skips a domain the block already has. The site then
+			// repeats that domain and is deleted below.
+			updated, err := rowsChanged(tx.Exec("UPDATE OR IGNORE sites SET domain = ? WHERE id = ?", normalized, s.id))
 			if err != nil {
-				return report, err
+				return report, fmt.Errorf("could not update site '%s' in block '%s': %w", s.Domain, s.Block, err)
 			}
-			if stopped {
-				report.Stopped = append(report.Stopped, s.Block)
+			if updated > 0 {
+				report.Updated++
+				continue
 			}
-			continue
 		}
 
-		// The update skips a domain the block already has. The site then repeats
-		// that domain, so delete it.
-		updated, err := rowsChanged(tx.Exec("UPDATE OR IGNORE sites SET domain = ? WHERE id = ?", normalized, s.id))
-		if err != nil {
-			return report, fmt.Errorf("could not update site '%s' in block '%s': %w", s.Domain, s.Block, err)
+		if _, err := tx.Exec("DELETE FROM sites WHERE id = ?", s.id); err != nil {
+			return report, fmt.Errorf("could not remove site '%s' from block '%s': %w", s.Domain, s.Block, err)
 		}
-		if updated > 0 {
-			report.Updated++
+		if normalized != "" {
+			report.Merged++
 			continue
 		}
-		if _, err := tx.Exec("DELETE FROM sites WHERE id = ?", s.id); err != nil {
-			return report, fmt.Errorf("could not merge site '%s' in block '%s': %w", s.Domain, s.Block, err)
+		report.Invalid = append(report.Invalid, s.Site)
+		stopped, err := deactivateIfEmpty(tx, s.blockID)
+		if err != nil {
+			return report, err
 		}
-		report.Merged++
+		if stopped {
+			report.Stopped = append(report.Stopped, s.Block)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

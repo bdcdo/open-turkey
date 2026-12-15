@@ -32,8 +32,7 @@ Run `CGO_ENABLED=0 go build ./...` to build all packages and
 - The SQLite database in `internal/db/` uses WAL mode and stores data in
   `/var/lib/open-turkey/open-turkey.db`. See [Database access](#database-access).
 - `add-site`, `remove-site`, `add-app` and `remove-app` normalize their
-  arguments (domains with `NormalizeDomain`, process names by trimming spaces
-  and lowercasing),
+  arguments with `blocker.NormalizeDomain` or `blocker.NormalizeProcessName`,
   drop repeats and reject an argument that is empty after normalization, such
   as `https://`, with an error that quotes it. No enforcement layer can block an
   empty value. `add-site` and `add-app` skip values the block already has and
@@ -83,17 +82,18 @@ processes. Keep each item below true, and keep a test for it in
 - [x] A block holds each site and app once. The unique indexes
   `idx_sites_block_domain` and `idx_apps_block_process` enforce it for every
   writer and serve the lookups by `block_id`. When one is missing, `OpenDB`
-  runs one transaction on older databases. It deletes blank sites and apps
-  and repeated rows, keeping the oldest, and saves process names trimmed and
-  in lowercase. It then creates both indexes and drops the older
-  `idx_sites_block_id` and `idx_apps_block_id`. The process layer compares
-  names in lowercase, so a block, locked or not, blocks the same things. The
-  migration never changes an activation or its lock.
+  runs one transaction on older databases. It saves process names in the form
+  of `NormalizeProcessName`, deletes blank sites and apps and repeated rows,
+  keeping the oldest, creates both indexes and drops the older
+  `idx_sites_block_id` and `idx_apps_block_id`. The layers normalize values the
+  same way, so a block, locked or not, blocks the same things. The migration
+  never changes an activation or its lock.
 
 Known limits:
 
 - The migration lowercases stored process names with SQLite's `lower()`,
-  which changes only ASCII letters, while `add-app` lowercases every letter.
+  which changes only ASCII letters, while `NormalizeProcessName` lowercases
+  every letter.
   A stored name with a non-ASCII capital keeps it and still blocks the same
   process, but `remove-app` cannot remove it and `add-app` can save it a
   second time in lowercase.

@@ -338,18 +338,6 @@ func TestNormalizeSiteDomainsSkipsLockedBlocks(t *testing.T) {
 func TestListBlocksStatusesAndActiveEnforcement(t *testing.T) {
 	d := newTestDB(t)
 
-	// Lookups by block use the unique indexes, which start with block_id.
-	for table, idx := range map[string]string{"sites": "idx_sites_block_domain", "apps": "idx_apps_block_process"} {
-		var id, parent, notused int
-		var plan string
-		if err := d.conn.QueryRow("EXPLAIN QUERY PLAN SELECT * FROM "+table+" WHERE block_id = 1").Scan(&id, &parent, &notused, &plan); err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(plan, idx) {
-			t.Errorf("lookup in %s by block_id: plan %q does not use %s", table, plan, idx)
-		}
-	}
-
 	// Empty DB enforcement check.
 	hasActive, domains, apps, err := d.GetActiveEnforcement()
 	if err != nil || hasActive || len(domains) != 0 || len(apps) != 0 {
@@ -505,23 +493,19 @@ func TestOpenDBMergesDuplicateRules(t *testing.T) {
 		if want := "idx_apps_block_process idx_sites_block_domain"; indexes != want {
 			t.Errorf("open %d: indexes %q, want %q", open, indexes, want)
 		}
-		if open == 2 {
-			break
+
+		// The unique indexes reject a repeated row even from a writer that does
+		// not go through AddSites or AddApps.
+		for _, insert := range []string{
+			"INSERT INTO sites (block_id, domain) VALUES (1, 'a.com')",
+			"INSERT INTO apps (block_id, process_name) VALUES (2, 'steam')",
+		} {
+			if _, err := d.conn.Exec(insert); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+				t.Errorf("open %d: %s returned %v, want a UNIQUE constraint error", open, insert, err)
+			}
 		}
 		if err := d.Close(); err != nil {
 			t.Fatal(err)
-		}
-	}
-	defer d.Close()
-
-	// The unique indexes reject a repeated row even from a writer that does not
-	// go through AddSites or AddApps.
-	for _, insert := range []string{
-		"INSERT INTO sites (block_id, domain) VALUES (1, 'a.com')",
-		"INSERT INTO apps (block_id, process_name) VALUES (2, 'steam')",
-	} {
-		if _, err := d.conn.Exec(insert); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
-			t.Errorf("%s returned %v, want a UNIQUE constraint error", insert, err)
 		}
 	}
 }

@@ -97,21 +97,26 @@ func siteArgs(args []string) ([]string, error) {
 	return ruleArgs(args, "domain", blocker.NormalizeDomain)
 }
 
-// appArgs saves process names in lowercase, as the process layer compares
-// them, without the spaces around them, which no process name has.
+// appArgs normalizes process names to the form the process layer compares.
 func appArgs(args []string) ([]string, error) {
-	return ruleArgs(args, "process name", func(name string) string {
-		return strings.ToLower(strings.TrimSpace(name))
-	})
+	return ruleArgs(args, "process name", blocker.NormalizeProcessName)
 }
 
-// printAdded reports how many values an add command saved and lists those the
-// block already had.
-func printAdded(kind, block string, requested, existing []string) {
-	fmt.Printf("%s added to block '%s': %d.\n", kind, block, len(requested)-len(existing))
+// addRules saves values with add, then reports how many it saved and lists
+// those the block already had. kind names the values in the report.
+func addRules(block, kind string, values []string, add func(*db.DB) ([]string, bool, error)) error {
+	var existing []string
+	if err := editBlock(func(d *db.DB) (active bool, err error) {
+		existing, active, err = add(d)
+		return active, err
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("%s added to block '%s': %d.\n", kind, block, len(values)-len(existing))
 	if len(existing) > 0 {
 		fmt.Printf("Already in the block: %s.\n", strings.Join(existing, ", "))
 	}
+	return nil
 }
 
 // Parent command — block
@@ -170,26 +175,14 @@ var blockAddSiteCmd = &cobra.Command{
 	// MinimumNArgs(2) requires a block name and at least one domain.
 	Args: cobra.MinimumNArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// The first argument names the block.
+		// The first argument names the block, and the slice args[1:] holds the
+		// domains.
 		name := args[0]
-		// The slice args[1:] contains all arguments from the second one onward.
-		// Normalize each domain before storing it so the database uses a
-		// consistent format.
 		domains, err := siteArgs(args[1:])
 		if err != nil {
 			return err
 		}
-
-		var existing []string
-		if err := editBlock(func(d *db.DB) (active bool, err error) {
-			existing, active, err = d.AddSites(name, domains)
-			return active, err
-		}); err != nil {
-			return err
-		}
-
-		printAdded("Sites", name, domains, existing)
-		return nil
+		return addRules(name, "Sites", domains, func(d *db.DB) ([]string, bool, error) { return d.AddSites(name, domains) })
 	},
 }
 
@@ -237,17 +230,7 @@ var blockAddAppCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-
-		var existing []string
-		if err := editBlock(func(d *db.DB) (active bool, err error) {
-			existing, active, err = d.AddApps(name, processNames)
-			return active, err
-		}); err != nil {
-			return err
-		}
-
-		printAdded("Apps", name, processNames, existing)
-		return nil
+		return addRules(name, "Apps", processNames, func(d *db.DB) ([]string, bool, error) { return d.AddApps(name, processNames) })
 	},
 }
 
