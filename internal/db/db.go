@@ -8,7 +8,9 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/brunodcdo/open-turkey/internal/lock"
 
@@ -125,38 +127,51 @@ CREATE INDEX IF NOT EXISTS idx_apps_block_id  ON apps(block_id);
 
 // Opening and closing the database
 
-// OpenDB opens or creates a SQLite database at the given path.
-//
-//  1. Open a connection using the sqlite driver registered by modernc.org/sqlite.
-//  2. Enable foreign keys explicitly. SQLite may leave them disabled by default, which prevents ON DELETE CASCADE from working.
-//  3. Enable write-ahead logging (WAL) so the daemon can read while the CLI writes. This reduces contention compared with the rollback journal.
-//  4. Run the migrations to ensure that all tables exist.
+// defaultBusyTimeout bounds how long a statement waits for another process to release
+// the write lock before it fails with "database is locked". Open Turkey's
+// transactions last milliseconds, so the wait is normally short. The bound
+// keeps a stuck writer from hanging a command or the daemon forever.
+const defaultBusyTimeout = 5 * time.Second
+
+// OpenDB opens or creates a SQLite database at the given path and creates any
+// missing tables. It waits up to defaultBusyTimeout for other writers.
 func OpenDB(dbPath string) (*DB, error) {
-	// The driver registers as "sqlite". dbPath points to the .db file on disk.
-	conn, err := sql.Open("sqlite", dbPath)
+	return openDB(dbPath, defaultBusyTimeout)
+}
+
+// openDB configures every connection through the connection string, because
+// database/sql keeps a pool of connections and a PRAGMA run with Exec reaches
+// only one of them. The driver runs busy_timeout first on each new connection.
+//
+//   - busy_timeout makes a statement wait for another writer instead of
+//     failing at once.
+//   - foreign_keys enables ON DELETE CASCADE, which SQLite leaves disabled on
+//     each new connection.
+//   - journal_mode=WAL lets the daemon read while the CLI writes. It is stored
+//     in the file, so repeating it on later connections changes nothing.
+//   - _txlock=immediate starts every transaction with BEGIN IMMEDIATE. The
+//     edits read the lock state before they write. A deferred transaction would
+//     take the write lock only at its first write, and if another process
+//     wrote in between, SQLite would fail it at once with SQLITE_BUSY without
+//     waiting. Taking the lock at BEGIN lets busy_timeout apply.
+func openDB(dbPath string, busyTimeout time.Duration) (*DB, error) {
+	params := url.Values{}
+	params.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyTimeout.Milliseconds()))
+	params.Add("_pragma", "foreign_keys(1)")
+	params.Add("_pragma", "journal_mode(WAL)")
+	params.Set("_txlock", "immediate")
+
+	// The driver registers as "sqlite" and reads the parameters after "?".
+	conn, err := sql.Open("sqlite", dbPath+"?"+params.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("could not open database at '%s': %w", dbPath, err)
 	}
 
-	// Open may only validate the parameters. Ping forces an actual connection so
-	// we can check that the database is reachable.
+	// Open may only validate the parameters. Ping forces an actual connection,
+	// which also applies the settings above, so an error appears here.
 	if err := conn.Ping(); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("could not connect to the database: %w", err)
-	}
-
-	// Explicitly enable foreign key enforcement. Otherwise SQLite can ignore
-	// foreign keys and skip cascading deletes.
-	if _, err := conn.Exec("PRAGMA foreign_keys = ON"); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("could not enable foreign keys: %w", err)
-	}
-
-	// WAL allows reads during a write. With the default rollback journal, writes
-	// can block readers.
-	if _, err := conn.Exec("PRAGMA journal_mode = WAL"); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("could not enable WAL mode: %w", err)
 	}
 
 	// IF NOT EXISTS makes it safe to run the migrations every time we open the
@@ -821,53 +836,70 @@ func (d *DB) GetAllBlockedApps() ([]string, error) {
 
 // Data maintenance
 
-// SiteRow holds the ID and domain of a row in sites.
-type SiteRow struct {
-	ID     int
-	Domain string
-}
-
-// GetAllSitesRaw returns site IDs and domains across all blocks for data
-// migration and normalization.
-func (d *DB) GetAllSitesRaw() ([]SiteRow, error) {
-	rows, err := d.conn.Query("SELECT id, domain FROM sites")
-	if err != nil {
-		return nil, fmt.Errorf("could not retrieve sites: %w", err)
-	}
-	defer rows.Close()
-
-	var sites []SiteRow
-	for rows.Next() {
-		var s SiteRow
-		if err := rows.Scan(&s.ID, &s.Domain); err != nil {
-			return nil, fmt.Errorf("could not read site: %w", err)
-		}
-		sites = append(sites, s)
-	}
-	return sites, rows.Err()
-}
-
-// UpdateSiteDomain updates a site's domain by ID.
-func (d *DB) UpdateSiteDomain(id int, domain string) error {
+// NormalizeSiteDomains replaces every stored domain with normalize(domain) in
+// one transaction, so it checks each lock in the same transaction as the
+// writes. A locked block cannot be edited, so its sites keep their domains and
+// its name is reported once in skipped, in name order. The lock test matches
+// editableBlockID.
+func (d *DB) NormalizeSiteDomains(normalize func(string) string) (updated int, skipped []string, err error) {
 	tx, err := d.conn.Begin()
 	if err != nil {
-		return fmt.Errorf("could not start transaction: %w", err)
+		return 0, nil, fmt.Errorf("could not start transaction: %w", err)
 	}
 	defer tx.Rollback()
 
-	var name string
-	if err := tx.QueryRow(`
-		SELECT b.name FROM blocks b JOIN sites s ON s.block_id = b.id WHERE s.id = ?
-	`, id).Scan(&name); err != nil {
-		return fmt.Errorf("could not find the block for site %d: %w", id, err)
+	type site struct {
+		id            int
+		domain, block string
+		locked        bool
 	}
-	if _, _, err := editableBlockID(tx, name); err != nil {
-		return err
+	rows, err := tx.Query(`
+		SELECT s.id, s.domain, b.name, COALESCE(ab.locked, 0)
+		FROM sites s
+		JOIN blocks b ON b.id = s.block_id
+		LEFT JOIN active_blocks ab ON ab.block_id = b.id
+		ORDER BY b.name, s.id
+	`)
+	if err != nil {
+		return 0, nil, fmt.Errorf("could not retrieve sites: %w", err)
 	}
-	if _, err := tx.Exec("UPDATE sites SET domain = ? WHERE id = ?", domain, id); err != nil {
-		return fmt.Errorf("could not update site %d: %w", id, err)
+	// Read every row before updating, so no UPDATE runs while the query that
+	// selects the same table is still open.
+	var sites []site
+	for rows.Next() {
+		var s site
+		if err := rows.Scan(&s.id, &s.domain, &s.block, &s.locked); err != nil {
+			rows.Close()
+			return 0, nil, fmt.Errorf("could not read site: %w", err)
+		}
+		sites = append(sites, s)
 	}
-	return tx.Commit()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, nil, fmt.Errorf("could not iterate over sites: %w", err)
+	}
+
+	for _, s := range sites {
+		normalized := normalize(s.domain)
+		if normalized == s.domain {
+			continue
+		}
+		if s.locked {
+			if n := len(skipped); n == 0 || skipped[n-1] != s.block {
+				skipped = append(skipped, s.block)
+			}
+			continue
+		}
+		if _, err := tx.Exec("UPDATE sites SET domain = ? WHERE id = ?", normalized, s.id); err != nil {
+			return 0, nil, fmt.Errorf("could not update site '%s' in block '%s': %w", s.domain, s.block, err)
+		}
+		updated++
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, nil, fmt.Errorf("could not save normalized domains: %w", err)
+	}
+	return updated, skipped, nil
 }
 
 // Private helpers

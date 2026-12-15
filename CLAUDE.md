@@ -30,7 +30,10 @@ Run `CGO_ENABLED=0 go build ./...` to build all packages and
 - The systemd service in `internal/daemon/` checks the layers every five seconds
   and reapplies missing rules after manual changes.
 - The SQLite database in `internal/db/` uses WAL mode and stores data in
-  `/var/lib/open-turkey/open-turkey.db`.
+  `/var/lib/open-turkey/open-turkey.db`. See [Database access](#database-access).
+- `cmd/fix-domains` normalizes domains saved before `add-site` normalized them.
+  Every enforcement layer normalizes domains again, so active blocks need no
+  refresh and the sites of a skipped locked block stay blocked.
 - The typing challenge in `internal/lock/` discourages impulsive deactivation.
   A block started with `--lock` must be unlocked before it can be edited or stopped.
   Its length must be from `MinLockChars` (1) to `MaxLockChars` (4000), below the
@@ -47,6 +50,33 @@ Run `CGO_ENABLED=0 go build ./...` to build all packages and
   skip `defer database.Close()`. `Execute` prints `Error: ...` and exits with
   status 1. A failed unlock challenge returns `errUnlockFailed`, which `Execute`
   prints without that prefix.
+
+## Database access
+
+The CLI, the daemon and `fix-domains` open the same file from separate
+processes. Keep each item below true, and keep a test for it in
+`internal/db/concurrency_test.go` or `internal/db/db_test.go`:
+
+- [x] Program code opens the database only through `db.OpenDB`. Settings go in
+  the connection string, never in `conn.Exec("PRAGMA ...")`, because
+  `database/sql` keeps a pool and a PRAGMA reaches only one connection.
+- [x] Every pooled connection has `foreign_keys` on (for `ON DELETE CASCADE`),
+  `busy_timeout` set and WAL mode.
+- [x] A writer waits for another process's write lock for up to
+  `defaultBusyTimeout` (5 s), then fails with "database is locked".
+- [x] Every transaction starts with `BEGIN IMMEDIATE` (`_txlock=immediate`).
+  The edits read the lock state before they write, and a deferred transaction
+  fails at once with `SQLITE_BUSY` when another process wrote in between.
+- [x] `fix-domains` skips each locked block with one warning instead of
+  stopping at the first one, normalizes the rest in one transaction, reports
+  the counts and closes the database before it exits.
+
+Known limits:
+
+- Reads that span several queries (`GetBlock`, `GetActiveBlocks`,
+  `GetActiveEnforcement`) do not use a transaction, so a concurrent edit can
+  make one result mix two states. The daemon corrects this on its next pass
+  five seconds later.
 
 ## System installation
 
