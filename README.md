@@ -131,6 +131,17 @@ Remove an entire block (must be inactive):
 open-turkey block remove social-media
 ```
 
+## Firefox policies shared with other tools
+
+Firefox reads a single `/etc/firefox/policies/policies.json`, which system administrators and other tools may also use. Open Turkey adds its patterns to `WebsiteFilter.Block` and records them in `/var/lib/open-turkey/firefox-policy-state.json`. When a block stops, it removes only the entries recorded there and leaves every other policy, `Block` entry and `Exceptions` list in place. If the file is not valid JSON or cannot be read, Open Turkey reports an error and leaves it untouched; the other layers keep working.
+
+Limits:
+
+- An entry that was already in `Block` stays when the block stops, because Open Turkey did not add it. Entries written by versions before this record existed are not removed automatically; delete them by hand.
+- If someone else adds an entry identical to one Open Turkey added, without adding a second copy, it is removed when the block stops.
+- An `Exceptions` entry written by someone else can allow a blocked site in Firefox. The other layers still apply.
+- Rewriting the file normalizes its formatting and key order.
+
 ## Service (daemon) and logs
 
 The daemon is managed by `systemd`:
