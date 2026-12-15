@@ -1,30 +1,30 @@
-# Arquivo de unidade systemd para o Open Turkey
-# Este servico gerencia o daemon do bloqueador de produtividade
+# Open Turkey systemd unit
+# This service manages the background process that enforces blocks.
 
 [Unit]
-# Descricao do servico exibida em comandos como 'systemctl status'
-Description=Open Turkey - Bloqueador de Produtividade
-# Link para a documentacao oficial do projeto
-Documentation=https://github.com/brunodcdo/open-turkey
-# Garante que o servico so inicia apos a rede estar disponivel
+# Description shown by systemctl status
+Description=Open Turkey - Website and app blocker
+# Official project documentation
+Documentation=https://github.com/bdcdo/open-turkey
+# Order startup after the network target.
 After=network.target
 
 [Service]
-# Tipo 'simple': o processo principal e o proprio ExecStart
+# With Type=simple the ExecStart process is the main service process.
 Type=simple
-# Comando para iniciar o daemon do Open Turkey
-# Usa o binario real (open-turkey-bin), nao o wrapper script,
-# pois o systemd ja executa como root — nao precisa de sudo
+# Start the Open Turkey daemon.
+# Use the executable directly. The sudo wrapper is unnecessary
+# because systemd already runs this service as root.
 ExecStart=/usr/local/bin/open-turkey-bin daemon
-# Reinicia automaticamente o servico em caso de falha
+# Restart the service automatically after it exits.
 Restart=always
-# Aguarda 5 segundos antes de reiniciar o servico
+# Wait five seconds before restarting.
 RestartSec=5
-# Redireciona a saida padrao para o journal do systemd
+# Send standard output to the systemd journal.
 StandardOutput=journal
-# Redireciona a saida de erro para o journal do systemd
+# Send standard error to the systemd journal.
 StandardError=journal
 
 [Install]
-# Inicia o servico automaticamente no modo multi-usuario (boot normal)
+# Start automatically at boot in multi-user mode.
 WantedBy=multi-user.target

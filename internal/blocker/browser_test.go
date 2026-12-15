@@ -5,157 +5,156 @@ import (
 	"testing"
 )
 
-// TestNormalizarDominio cobre a normalização de entradas variadas para o host
-// canônico que alimenta a geração de padrões de bloqueio. São casos de lógica
-// pura — sem I/O nem root — que valem para todos os navegadores, inclusive o
-// Brave, já que todos derivam dos mesmos padrões.
-func TestNormalizarDominio(t *testing.T) {
-	casos := []struct {
-		nome     string
-		entrada  string
-		esperado string
+// TestNormalizeDomain checks the canonical host used to generate blocking
+// patterns from different inputs. These tests need no I/O or root privileges.
+// All supported browsers, including Brave, use the same normalization.
+func TestNormalizeDomain(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
 	}{
-		{"dominio simples", "facebook.com", "facebook.com"},
-		{"maiusculas viram minusculas", "Facebook.COM", "facebook.com"},
-		{"espacos em volta", "  facebook.com  ", "facebook.com"},
-		{"url completa extrai o host", "https://www.facebook.com/feed", "www.facebook.com"},
-		{"caminho sem scheme e descartado", "example.com/foo/bar", "example.com"},
-		{"porta e removida", "example.com:443", "example.com"},
-		{"url com porta extrai host sem a porta", "https://example.com:8080/x", "example.com"},
-		{"ponto final e removido", "example.com.", "example.com"},
-		{"string vazia", "", ""},
-		{"apenas espacos", "   ", ""},
+		{"plain domain", "facebook.com", "facebook.com"},
+		{"convert uppercase to lowercase", "Facebook.COM", "facebook.com"},
+		{"trim surrounding whitespace", "  facebook.com  ", "facebook.com"},
+		{"extract host from full URL", "https://www.facebook.com/feed", "www.facebook.com"},
+		{"discard path without a scheme", "example.com/foo/bar", "example.com"},
+		{"strip port", "example.com:443", "example.com"},
+		{"extract host without port from URL", "https://example.com:8080/x", "example.com"},
+		{"strip trailing dot", "example.com.", "example.com"},
+		{"empty string", "", ""},
+		{"whitespace only", "   ", ""},
 	}
 
-	for _, c := range casos {
-		t.Run(c.nome, func(t *testing.T) {
-			obtido := NormalizarDominio(c.entrada)
-			if obtido != c.esperado {
-				t.Errorf("NormalizarDominio(%q) = %q; esperado %q", c.entrada, obtido, c.esperado)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := NormalizeDomain(c.input)
+			if got != c.want {
+				t.Errorf("NormalizeDomain(%q) = %q, want %q", c.input, got, c.want)
 			}
 		})
 	}
 }
 
-// TestGerarPadroesFirefox valida os match-patterns *://.../* do WebsiteFilter
-// do Firefox: os dois padrões por domínio (raiz e wildcard de subdomínio), o
-// colapso do prefixo "www.", a deduplicação e o resultado ordenado.
-func TestGerarPadroesFirefox(t *testing.T) {
-	casos := []struct {
-		nome     string
-		dominios []string
-		esperado []string
+// TestFirefoxPatterns checks WebsiteFilter match patterns (*://.../*). Each
+// domain produces an exact pattern and a subdomain wildcard. The test covers
+// stripping www. from the wildcard base, deduplication and sorting.
+func TestFirefoxPatterns(t *testing.T) {
+	cases := []struct {
+		name    string
+		domains []string
+		want    []string
 	}{
 		{
-			nome:     "dominio raiz gera os dois padroes",
-			dominios: []string{"facebook.com"},
-			esperado: []string{"*://*.facebook.com/*", "*://facebook.com/*"},
+			name:    "root domain generates both patterns",
+			domains: []string{"facebook.com"},
+			want:    []string{"*://*.facebook.com/*", "*://facebook.com/*"},
 		},
 		{
-			nome:     "prefixo www colapsa no wildcard sem www",
-			dominios: []string{"www.facebook.com"},
-			esperado: []string{"*://*.facebook.com/*", "*://www.facebook.com/*"},
+			name:    "drop www from wildcard",
+			domains: []string{"www.facebook.com"},
+			want:    []string{"*://*.facebook.com/*", "*://www.facebook.com/*"},
 		},
 		{
-			nome:     "raiz e www compartilham e deduplicam o wildcard",
-			dominios: []string{"facebook.com", "www.facebook.com"},
-			esperado: []string{"*://*.facebook.com/*", "*://facebook.com/*", "*://www.facebook.com/*"},
+			name:    "root and www share one wildcard",
+			domains: []string{"facebook.com", "www.facebook.com"},
+			want:    []string{"*://*.facebook.com/*", "*://facebook.com/*", "*://www.facebook.com/*"},
 		},
 		{
-			nome:     "dominio repetido nao duplica padroes",
-			dominios: []string{"facebook.com", "facebook.com"},
-			esperado: []string{"*://*.facebook.com/*", "*://facebook.com/*"},
+			name:    "repeated domain yields unique patterns",
+			domains: []string{"facebook.com", "facebook.com"},
+			want:    []string{"*://*.facebook.com/*", "*://facebook.com/*"},
 		},
 		{
-			nome:     "www em dominio de label unico nao vira curinga do TLD",
-			dominios: []string{"www.com"},
-			esperado: []string{"*://*.www.com/*", "*://www.com/*"},
+			name:    "www before a single label does not create a TLD wildcard",
+			domains: []string{"www.com"},
+			want:    []string{"*://*.www.com/*", "*://www.com/*"},
 		},
 		{
-			nome:     "entradas vazias sao ignoradas",
-			dominios: []string{"", "   "},
-			esperado: []string{},
+			name:    "ignore empty entries",
+			domains: []string{"", "   "},
+			want:    []string{},
 		},
 		{
-			nome:     "sem dominios resulta em lista vazia",
-			dominios: nil,
-			esperado: []string{},
+			name:    "no domains yields an empty list",
+			domains: nil,
+			want:    []string{},
 		},
 	}
 
-	for _, c := range casos {
-		t.Run(c.nome, func(t *testing.T) {
-			obtido := gerarPadroesFirefox(c.dominios)
-			if !reflect.DeepEqual(obtido, c.esperado) {
-				t.Errorf("gerarPadroesFirefox(%v) = %v; esperado %v", c.dominios, obtido, c.esperado)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := firefoxPatterns(c.domains)
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("firefoxPatterns(%v) = %v, want %v", c.domains, got, c.want)
 			}
 		})
 	}
 }
 
-// TestGerarFiltrosChromium valida os filtros do URLBlocklist (Chromium/Chrome/
-// Brave): um filtro bare por domínio, prefixo "www." removido, deduplicação e
-// ordenação. O caso "uol.com.br" é o de regressão do bug que deixava a Folha
-// (folha.uol.com.br, subdomínio) passar — o filtro bare "uol.com.br" cobre
-// todos os subdomínios no navegador, sem precisar de curinga.
-func TestGerarFiltrosChromium(t *testing.T) {
-	casos := []struct {
-		nome     string
-		dominios []string
-		esperado []string
+// TestChromiumFilters checks URLBlocklist for Chromium, Chrome and Brave. Each
+// domain produces a single bare filter after removing www., deduplicating and
+// sorting. The uol.com.br regression case covers Folha (folha.uol.com.br), which
+// used to slip through. A bare filter matches subdomains without an explicit
+// wildcard.
+func TestChromiumFilters(t *testing.T) {
+	cases := []struct {
+		name    string
+		domains []string
+		want    []string
 	}{
 		{
-			nome:     "dominio raiz vira filtro bare",
-			dominios: []string{"facebook.com"},
-			esperado: []string{"facebook.com"},
+			name:    "root domain yields a bare filter",
+			domains: []string{"facebook.com"},
+			want:    []string{"facebook.com"},
 		},
 		{
-			nome:     "prefixo www e removido (bare cobre subdominios)",
-			dominios: []string{"www.facebook.com"},
-			esperado: []string{"facebook.com"},
+			name:    "remove www because bare filters cover subdomains",
+			domains: []string{"www.facebook.com"},
+			want:    []string{"facebook.com"},
 		},
 		{
-			nome:     "raiz e www deduplicam no mesmo filtro bare",
-			dominios: []string{"facebook.com", "www.facebook.com"},
-			esperado: []string{"facebook.com"},
+			name:    "root and www share a bare filter",
+			domains: []string{"facebook.com", "www.facebook.com"},
+			want:    []string{"facebook.com"},
 		},
 		{
-			nome:     "regressao folha: bloquear uol.com.br cobre o subdominio",
-			dominios: []string{"uol.com.br"},
-			esperado: []string{"uol.com.br"},
+			name:    "Folha regression - uol.com.br covers its subdomains",
+			domains: []string{"uol.com.br"},
+			want:    []string{"uol.com.br"},
 		},
 		{
-			nome:     "url completa e normalizada para o host bare",
-			dominios: []string{"https://www.uol.com.br/folha"},
-			esperado: []string{"uol.com.br"},
+			name:    "normalize full URL to bare host",
+			domains: []string{"https://www.uol.com.br/folha"},
+			want:    []string{"uol.com.br"},
 		},
 		{
-			nome:     "www em dominio de label unico nao vira o TLD inteiro",
-			dominios: []string{"www.com"},
-			esperado: []string{"www.com"},
+			name:    "www before a single label does not block the entire TLD",
+			domains: []string{"www.com"},
+			want:    []string{"www.com"},
 		},
 		{
-			nome:     "varios dominios saem ordenados",
-			dominios: []string{"reddit.com", "globo.com"},
-			esperado: []string{"globo.com", "reddit.com"},
+			name:    "sort multiple domains",
+			domains: []string{"reddit.com", "globo.com"},
+			want:    []string{"globo.com", "reddit.com"},
 		},
 		{
-			nome:     "entradas vazias sao ignoradas",
-			dominios: []string{"", "   "},
-			esperado: []string{},
+			name:    "ignore empty entries",
+			domains: []string{"", "   "},
+			want:    []string{},
 		},
 		{
-			nome:     "sem dominios resulta em lista vazia",
-			dominios: nil,
-			esperado: []string{},
+			name:    "no domains yields an empty list",
+			domains: nil,
+			want:    []string{},
 		},
 	}
 
-	for _, c := range casos {
-		t.Run(c.nome, func(t *testing.T) {
-			obtido := gerarFiltrosChromium(c.dominios)
-			if !reflect.DeepEqual(obtido, c.esperado) {
-				t.Errorf("gerarFiltrosChromium(%v) = %v; esperado %v", c.dominios, obtido, c.esperado)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := chromiumFilters(c.domains)
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("chromiumFilters(%v) = %v, want %v", c.domains, got, c.want)
 			}
 		})
 	}

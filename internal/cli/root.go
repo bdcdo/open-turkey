@@ -1,14 +1,11 @@
-// Package cli define os comandos de linha de comando do Open Turkey usando Cobra.
+// Package cli defines Open Turkey's command-line interface with Cobra.
 //
-// O Cobra é uma biblioteca popular em Go para criar CLIs. Ele organiza a aplicação
-// em "comandos" (commands) que podem ter subcomandos, flags e argumentos.
-// Por exemplo: "open-turkey block create redes-sociais" tem:
-//   - "open-turkey" como comando raiz (root)
-//   - "block" como subcomando
-//   - "create" como sub-subcomando
-//   - "redes-sociais" como argumento
+// Cobra organizes a CLI into commands with subcommands, flags and arguments. For
+// example, in "open-turkey block create social-media", open-turkey is the root
+// command, block is a subcommand, create is its child and social-media is an
+// argument.
 //
-// Este arquivo define o comando raiz e a função Execute() que inicia tudo.
+// This file defines the root command and the Execute function that starts it.
 package cli
 
 import (
@@ -18,21 +15,18 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// rootCmd é o comando raiz da aplicação. Todos os outros comandos (block, session, etc.)
-// são adicionados como filhos deste comando. Quando o usuário digita "open-turkey"
-// sem argumentos, o Cobra exibe a ajuda deste comando automaticamente.
+// rootCmd is the parent of all top-level commands, including block and start.
+// When called without arguments, Cobra automatically displays its help.
 var rootCmd = &cobra.Command{
 	Use:   "open-turkey",
-	Short: "Bloqueador de produtividade para Linux via linha de comando",
+	Short: "Block distracting websites and apps on Linux from the command line",
 }
 
-// Execute inicializa e executa o comando raiz do Cobra.
-// Esta função é chamada pelo main.go — é o ponto de entrada da CLI.
-// Se qualquer comando retornar erro, imprimimos a mensagem no stderr
-// e encerramos o processo com código de saída 1.
+// Execute runs the root Cobra command. The main function calls this CLI entry
+// point. If a command fails, print the error to stderr and exit with status 1.
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintf(os.Stderr, "Erro: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 }

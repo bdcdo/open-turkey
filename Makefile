@@ -1,138 +1,138 @@
 # =============================================================================
 # Open Turkey - Makefile
-# Bloqueador de produtividade para Linux
+# Command-line productivity blocker for Linux
 # =============================================================================
 
-# Nome do binario final (compilado pelo Go)
+# Name of the binary built by Go
 BINARY_NAME=open-turkey
 
-# Nome do binario instalado no sistema
-# Renomeamos para "open-turkey-bin" para separar o binario real
-# do wrapper script que o usuario executa diretamente
+# Name of the installed binary
+# Use open-turkey-bin for the executable so the wrapper can have
+# the open-turkey name that users type at the command line.
 BINARY_INSTALLED=open-turkey-bin
 
-# Caminho de instalacao do binario
+# Installation directory for both executables
 INSTALL_PATH=/usr/local/bin
 
-# Caminho do arquivo sudoers que permite executar sem senha
-# Usamos /etc/sudoers.d/ (diretorio de "drop-in") em vez de editar
-# /etc/sudoers diretamente — assim a regra e isolada e facil de remover
+# Passwordless sudo rule
+# Use a separate drop-in file under /etc/sudoers.d/ so we can
+# remove the rule without editing /etc/sudoers directly.
 SUDOERS_FILE=/etc/sudoers.d/open-turkey
 
-# Caminho para instalar o arquivo de servico do systemd
+# Directory for the systemd service unit
 SERVICE_PATH=/etc/systemd/system
 
-# Diretorio para armazenar o banco de dados SQLite
+# SQLite database directory
 DB_DIR=/var/lib/open-turkey
 
-# Inclui o Go instalado em /usr/local/go/bin no PATH
+# Include Go installations under /usr/local/go/bin in PATH.
 export PATH := /usr/local/go/bin:$(PATH)
 
 # -------------------------------------------------------
-# build: compila o binario
-# Usa CGO_ENABLED=0 pois utilizamos modernc.org/sqlite
-# (implementacao pura em Go, sem dependencia de CGo)
+# Build the binary.
+# Set CGO_ENABLED=0 because modernc.org/sqlite is a pure Go
+# implementation that requires no C toolchain.
 # -------------------------------------------------------
 .PHONY: build
 build:
-	@echo ">> Compilando o $(BINARY_NAME)..."
+	@echo ">> Building $(BINARY_NAME)..."
 	CGO_ENABLED=0 go build -o $(BINARY_NAME) ./cmd/open-turkey
 
 # -------------------------------------------------------
-# install: compila, copia o binario, instala o servico
-#          do systemd, cria o diretorio do banco,
-#          configura sudoers e cria o wrapper script
+# Build and install the binary, copy the systemd service unit,
+# create the database directory, configure sudoers and install
+# the wrapper script.
 #
-# Apos a instalacao, o usuario pode executar:
+# After installation, users can run commands such as
 #   open-turkey start ...
-# sem precisar digitar "sudo" nem senha.
+# without typing sudo or entering a password.
 # -------------------------------------------------------
 .PHONY: install
 install: build
-	@echo ">> Instalando o binario real como $(BINARY_INSTALLED)..."
-	# O binario real fica com outro nome para que o wrapper
-	# script possa ocupar o nome "open-turkey"
-	# Copiamos para um arquivo temporário e fazemos um rename atômico.
-	# Isso evita erro "Área de texto ocupada" (ETXTBSY) quando o daemon
-	# está executando o binário atual.
+	@echo ">> Installing the executable as $(BINARY_INSTALLED)..."
+	# Install the executable under a separate name so the wrapper
+	# can use the name open-turkey.
+	# Copy to a temporary file and rename it atomically.
+	# This avoids "Text file busy" (ETXTBSY) while the daemon
+	# is running the existing binary.
 	tmp="$(INSTALL_PATH)/.$(BINARY_INSTALLED).tmp.$$"; \
 	cp $(BINARY_NAME) "$$tmp"; \
 	chmod 755 "$$tmp"; \
 	mv -f "$$tmp" $(INSTALL_PATH)/$(BINARY_INSTALLED)
 
-	@echo ">> Criando wrapper script em $(INSTALL_PATH)/$(BINARY_NAME)..."
-	# O wrapper script e o que o usuario executa ao digitar "open-turkey".
-	# Ele chama "sudo open-turkey-bin" por baixo dos panos.
-	# "exec" substitui o processo do shell pelo sudo, evitando um
-	# processo intermediario desnecessario na arvore de processos.
-	# "$$@" repassa todos os argumentos do usuario (ex: start, block, etc.)
+	@echo ">> Creating the wrapper at $(INSTALL_PATH)/$(BINARY_NAME)..."
+	# When users type open-turkey, they run this wrapper.
+	# It runs open-turkey-bin via sudo.
+	# exec replaces the shell with sudo so the process tree
+	# contains no extra shell process.
+	# "$$@" forwards all arguments, including commands such as start and block.
 	printf '#!/bin/bash\n\
-# Wrapper script do Open Turkey\n\
-# Chama o binario real (open-turkey-bin) com sudo, de forma transparente.\n\
-# A regra em /etc/sudoers.d/open-turkey permite isso sem pedir senha.\n\
-# "exec" substitui este processo pelo sudo — nao fica shell sobrando.\n\
+# Open Turkey wrapper\n\
+# Run open-turkey-bin through sudo transparently.\n\
+# The rule in /etc/sudoers.d/open-turkey allows this without a password.\n\
+# exec replaces the shell with sudo so no extra shell stays running.\n\
 exec sudo $(INSTALL_PATH)/$(BINARY_INSTALLED) "$$@"\n' > $(INSTALL_PATH)/$(BINARY_NAME)
 	chmod 755 $(INSTALL_PATH)/$(BINARY_NAME)
 
-	@echo ">> Configurando sudoers para execucao sem senha..."
-	# Regra sudoers: permite que QUALQUER usuario execute open-turkey-bin
-	# como root, sem precisar digitar senha.
+	@echo ">> Configuring passwordless sudo..."
+	# This sudoers rule allows any user to run open-turkey-bin
+	# as root without a password.
 	#   ALL ALL=(root) NOPASSWD: /usr/local/bin/open-turkey-bin
 	#    |   |    |       |
-	#    |   |    |       +-- nao pede senha
-	#    |   |    +---------- executa como root
-	#    |   +--------------- qualquer usuario
-	#    +------------------- em qualquer host
+	#    |   |    |       +-- no password prompt
+	#    |   |    +---------- run as root
+	#    |   +--------------- on any host
+	#    +------------------- any user
 	#
-	# chmod 440: somente root e o grupo root podem ler o arquivo.
-	# Isso e obrigatorio — o sudo recusa arquivos com permissoes abertas.
+	# Mode 0440 grants read access only to root and the root group.
+	# sudo rejects insecure permissions on configuration files.
 	printf 'ALL ALL=(root) NOPASSWD: $(INSTALL_PATH)/$(BINARY_INSTALLED)\n' > $(SUDOERS_FILE)
 	chmod 440 $(SUDOERS_FILE)
 
-	@echo ">> Instalando o servico do systemd..."
+	@echo ">> Installing the systemd service..."
 	cp systemd/open-turkey.service $(SERVICE_PATH)/open-turkey.service
 	chmod 644 $(SERVICE_PATH)/open-turkey.service
 
-	@echo ">> Criando diretorio do banco de dados em $(DB_DIR)..."
+	@echo ">> Creating the database directory at $(DB_DIR)..."
 	mkdir -p $(DB_DIR)
 
-	@echo ">> Habilitando e iniciando o servico..."
+	@echo ">> Enabling and starting the service..."
 	systemctl daemon-reload
 	systemctl enable open-turkey.service
 	systemctl start open-turkey.service
 
-	@echo ">> Instalacao concluida com sucesso!"
+	@echo ">> Installation complete!"
 
 # -------------------------------------------------------
-# uninstall: para o servico, desabilita, remove o binario
-#            e o arquivo de servico do systemd
+# Stop and disable the service, then remove its unit,
+# executables and sudo rule.
 # -------------------------------------------------------
 .PHONY: uninstall
 uninstall:
-	@echo ">> Parando o servico..."
+	@echo ">> Stopping the service..."
 	-systemctl stop open-turkey.service
 
-	@echo ">> Desabilitando o servico..."
+	@echo ">> Disabling the service..."
 	-systemctl disable open-turkey.service
 
-	@echo ">> Removendo o arquivo de servico..."
+	@echo ">> Removing the service unit..."
 	rm -f $(SERVICE_PATH)/open-turkey.service
 	systemctl daemon-reload
 
-	@echo ">> Removendo o wrapper script e o binario real..."
+	@echo ">> Removing the wrapper and executable..."
 	rm -f $(INSTALL_PATH)/$(BINARY_NAME)
 	rm -f $(INSTALL_PATH)/$(BINARY_INSTALLED)
 
-	@echo ">> Removendo regra sudoers..."
+	@echo ">> Removing the sudoers rule..."
 	rm -f $(SUDOERS_FILE)
 
-	@echo ">> Desinstalacao concluida com sucesso!"
+	@echo ">> Uninstall complete!"
 
 # -------------------------------------------------------
-# clean: remove artefatos de compilacao
+# Remove build artifacts.
 # -------------------------------------------------------
 .PHONY: clean
 clean:
-	@echo ">> Limpando artefatos de compilacao..."
+	@echo ">> Removing build artifacts..."
 	rm -f $(BINARY_NAME)
-	@echo ">> Limpeza concluida!"
+	@echo ">> Cleanup complete!"

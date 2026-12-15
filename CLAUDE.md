@@ -1,44 +1,47 @@
 # Open Turkey
 
-Bloqueador de produtividade para Linux via linha de comando (CLI) + serviço `systemd`.
-
-Organiza o bloqueio em **blocos** (grupos nomeados) de **sites** (domínios) e
-**apps** (nomes de processos). Ao ativar um bloco, um daemon systemd garante
-continuamente que as camadas de bloqueio estejam aplicadas.
+Open Turkey is a command-line productivity blocker for Linux backed by a
+`systemd` service. A **block** groups **sites** (domains) and **apps** (process
+names) under one name. While a block is active, the daemon checks that
+all enforcement layers remain in effect.
 
 ## Build
 
 ```bash
 export PATH="/usr/local/go/bin:$PATH"
 make build            # CGO_ENABLED=0 go build -o open-turkey ./cmd/open-turkey
-sudo ./install.sh     # compila + instala binário, wrapper, sudoers, systemd e DB
+sudo ./install.sh     # Build and install the binary, wrapper, sudoers rule, service and database
 ```
 
-Build sem CGo porque o driver SQLite é `modernc.org/sqlite` (Go puro). Para
-verificar a compilação inteira: `CGO_ENABLED=0 go build ./...`.
+The pure Go SQLite driver `modernc.org/sqlite` lets us build without CGo.
+Run `CGO_ENABLED=0 go build ./...` to build all packages and
+`CGO_ENABLED=0 go test ./...` to run the tests.
 
-## Arquitetura
+## Architecture
 
-- **Entrypoint** (`cmd/open-turkey/main.go`): enxuto, só delega a `cli.Execute()`.
-- **CLI** (`internal/cli/`): comandos Cobra. `block.go` (CRUD de blocos),
-  `control.go` (`start`/`stop`/`unlock`/`status`).
-- **Camadas de bloqueio** (`internal/blocker/`): `/etc/hosts`, firewall iptables,
-  políticas de navegador (Firefox/Chrome/Chromium) e kill de processos.
-- **Daemon** (`internal/daemon/`): serviço systemd, reaplica as camadas a cada 5s
-  caso algo seja alterado manualmente.
-- **DB** (`internal/db/`): SQLite em `/var/lib/open-turkey/open-turkey.db` (WAL).
-- **Lock** (`internal/lock/`): desafio de digitação que trava a desativação de um
-  bloco (`--lock`), criando atrito contra desativação impulsiva.
+- The entry point in `cmd/open-turkey/main.go` delegates to `cli.Execute()`.
+- The Cobra CLI in `internal/cli/` manages blocks in `block.go` and implements
+  `start`, `stop`, `unlock` and `status` in `control.go`.
+- The four enforcement layers in `internal/blocker/` manage `/etc/hosts`,
+  iptables, browser policies (Firefox, Chrome, Chromium and Brave) and process termination.
+- The systemd service in `internal/daemon/` checks the layers every five seconds
+  and reapplies missing rules after manual changes.
+- The SQLite database in `internal/db/` uses WAL mode and stores data in
+  `/var/lib/open-turkey/open-turkey.db`.
+- The typing challenge in `internal/lock/` discourages impulsive deactivation.
+  A block started with `--lock` must be unlocked before it can be edited or stopped.
 
-## Instalação no sistema
+## System installation
 
-`make install` copia tudo para fora do diretório-fonte: binário real em
-`/usr/local/bin/open-turkey-bin`, wrapper `open-turkey` (faz `exec sudo`), regra
-em `/etc/sudoers.d/open-turkey`, unidade `open-turkey.service` e o DB em
-`/var/lib/open-turkey/`. O programa instalado não depende da pasta do projeto.
+`make install` copies everything outside the source directory. The executable
+lives at `/usr/local/bin/open-turkey-bin`. The `open-turkey` wrapper uses
+`exec sudo` with the rule in `/etc/sudoers.d/open-turkey`. The installer also
+sets up `open-turkey.service` and the database under `/var/lib/open-turkey/`.
+The installed program runs independently of the project directory.
 
-## Comandos
+## Commands
 
-Uso e exemplos completos no `README.md`. Resumo:
-`block create|add-site|add-app|remove-site|remove-app|list|info|remove`,
-`start [--lock]`, `stop`, `unlock`, `status`.
+See [README.md](README.md) for full usage and examples.
+
+- `block create|add-site|add-app|remove-site|remove-app|list|info|remove`
+- `start [--lock]`, `stop`, `unlock`, `status`

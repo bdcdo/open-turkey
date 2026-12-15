@@ -1,41 +1,32 @@
-// Package blocker implementa o bloqueio de sites no nível do sistema operacional.
+// Package blocker implements system-wide website and application blocking.
 //
-// COMO FUNCIONA O BLOQUEIO VIA /etc/hosts:
+// How does /etc/hosts work?
 //
-// Quando você digita "facebook.com" no navegador, o sistema operacional precisa
-// descobrir o endereço IP real daquele servidor (ex: 157.240.1.35). Para isso,
-// ele faz uma "consulta DNS" — basicamente pergunta a um servidor de nomes
-// "qual é o IP de facebook.com?".
+// When a browser opens facebook.com, it needs the server's IP address, for
+// example 157.240.1.35. Normally a DNS lookup asks a name server for that
+// address. On a Linux system configured to check local files first, /etc/hosts
+// acts like a local phone book. If the name is listed, the resolver uses its
+// address without asking an external DNS server.
 //
-// MAS, antes de fazer essa consulta na internet, o Linux SEMPRE verifica primeiro
-// o arquivo /etc/hosts. Esse arquivo funciona como uma "lista telefônica local":
-// se o domínio está lá, o sistema usa o IP definido no arquivo e NEM CONSULTA
-// o DNS externo.
+// Open Turkey maps blocked names to 0.0.0.0 so connections cannot reach the
+// intended site. Using 127.0.0.1 would explicitly point to localhost, which
+// might serve a confusing page from a local web server. The unspecified address
+// 0.0.0.0 is intended to make the connection fail quickly.
 //
-// O truque é simples: mapeamos os domínios que queremos bloquear para o endereço
-// 0.0.0.0 (um endereço inválido/inexistente). Quando o navegador tenta acessar
-// o site, ele recebe esse IP falso e a conexão falha imediatamente.
+// This affects browsers, mail clients and other applications that use the system
+// resolver. Switching between browsers that honor /etc/hosts will not bypass it.
 //
-// POR QUE 0.0.0.0 E NÃO 127.0.0.1?
-// O 127.0.0.1 (localhost) pode ter um servidor web rodando e mostraria uma página
-// de erro confusa. O 0.0.0.0 simplesmente não existe como destino — a conexão
-// falha instantaneamente, sem espera. É mais rápido e mais limpo.
+// How do we keep our entries separate?
 //
-// IMPORTANTE: Esse bloqueio afeta TODOS os programas do computador, não apenas
-// o navegador. Apps, clientes de email, qualquer coisa que use DNS será bloqueada.
-// Por isso é um método tão eficaz — não dá pra burlar trocando de navegador.
-//
-// COMO GERENCIAMOS NOSSA SEÇÃO:
-// Para não bagunçar as entradas originais do /etc/hosts (que podem incluir
-// configurações importantes do sistema), usamos marcadores especiais:
+// Markers identify the lines managed by Open Turkey.
 //
 //	# BEGIN OPEN-TURKEY
 //	0.0.0.0 facebook.com
 //	0.0.0.0 www.facebook.com
 //	# END OPEN-TURKEY
 //
-// Assim, quando precisamos remover o bloqueio, sabemos exatamente quais linhas
-// são nossas e quais são do sistema. Nunca tocamos no que está fora dos marcadores.
+// When clearing the block, remove the marked section and preserve the system
+// entries outside it.
 package blocker
 
 import (
@@ -44,181 +35,154 @@ import (
 	"strings"
 )
 
-// hostsPath é o caminho do arquivo de hosts do Linux.
-// Esse arquivo existe em todo sistema Unix/Linux e é lido automaticamente
-// pelo sistema operacional antes de qualquer consulta DNS.
+// hostsPath points to the standard Unix and Linux hosts file used by the local
+// resolver.
 const hostsPath = "/etc/hosts"
 
-// beginMarker e endMarker delimitam a seção que o Open Turkey gerencia.
-// Tudo que estiver ENTRE essas duas linhas foi escrito por nós e pode
-// ser removido com segurança. Tudo FORA dessas linhas pertence ao sistema
-// e NUNCA deve ser alterado.
+// beginMarker and endMarker delimit the section that Open Turkey owns. We can
+// replace everything between them without removing unrelated mappings.
 const (
 	beginMarker = "# BEGIN OPEN-TURKEY"
 	endMarker   = "# END OPEN-TURKEY"
 )
 
-// ApplyHosts recebe uma lista de domínios e bloqueia todos eles no /etc/hosts.
+// ApplyHosts blocks the supplied domains in /etc/hosts. It reads the current
+// file, removes the previous Open Turkey section to prevent duplicates, builds
+// the replacement mappings and writes the result with mode 0644.
 //
-// O processo é:
-//  1. Lê o conteúdo atual do /etc/hosts (para preservar as entradas do sistema)
-//  2. Remove qualquer seção anterior do Open Turkey (evita duplicatas)
-//  3. Monta uma nova seção com todos os domínios apontando para 0.0.0.0
-//  4. Grava o arquivo de volta com as permissões corretas (0644)
+// Each domain gets two entries.
 //
-// Para cada domínio, adicionamos DUAS entradas:
-//   - 0.0.0.0 dominio.com       (versão sem www)
-//   - 0.0.0.0 www.dominio.com   (versão com www)
+//	0.0.0.0 example.com
+//	0.0.0.0 www.example.com
 //
-// Isso é necessário porque "facebook.com" e "www.facebook.com" são tratados
-// como domínios DIFERENTES pelo sistema. Se bloqueássemos só um, o usuário
-// poderia acessar pelo outro.
+// The resolver treats facebook.com and www.facebook.com as separate names.
+// Blocking just one would leave the other accessible.
 func ApplyHosts(domains []string) error {
-	// Passo 1: Ler o conteúdo atual do /etc/hosts.
-	// Precisamos preservar tudo que já existe (entradas do sistema como
-	// "127.0.0.1 localhost") e apenas adicionar/atualizar nossa seção.
-	conteudo, err := os.ReadFile(hostsPath)
+	// Step 1. Read the current file to preserve system mappings such as
+	// "127.0.0.1 localhost" and user-defined entries.
+	content, err := os.ReadFile(hostsPath)
 	if err != nil {
-		return fmt.Errorf("erro ao ler o arquivo %s: %w", hostsPath, err)
+		return fmt.Errorf("could not read file %s: %w", hostsPath, err)
 	}
 
-	// Passo 2: Remover qualquer seção anterior do Open Turkey.
-	// Isso garante que não teremos entradas duplicadas caso o usuário
-	// mude a lista de sites bloqueados.
-	conteudoLimpo := removerSecaoOpenTurkey(string(conteudo))
+	// Step 2. Remove the previous section so changing the list or applying it
+	// twice does not duplicate entries.
+	cleanContent := removeOpenTurkeySection(string(content))
 
-	// Passo 3: Montar a nova seção com os domínios bloqueados.
-	// Cada domínio ganha duas linhas: uma com e outra sem "www.".
-	var secao strings.Builder
-	secao.WriteString(beginMarker + "\n")
+	// Step 3. Build a section with two entries per domain, with and without the
+	// www. prefix.
+	var section strings.Builder
+	section.WriteString(beginMarker + "\n")
 
-	for _, dominio := range domains {
-		// Normaliza entradas do tipo "https://exemplo.com/" ou "exemplo.com/".
-		dominio = NormalizarDominio(dominio)
-		if dominio == "" {
+	for _, domain := range domains {
+		// Normalize inputs such as "https://example.com/" and "example.com/".
+		domain = NormalizeDomain(domain)
+		if domain == "" {
 			continue
 		}
 
-		// Sempre adicionamos o domínio como foi informado
-		secao.WriteString(fmt.Sprintf("0.0.0.0 %s\n", dominio))
+		// Always include the normalized domain itself.
+		section.WriteString(fmt.Sprintf("0.0.0.0 %s\n", domain))
 
-		// Agora tratamos a versão com/sem "www.":
-		// Se o domínio JÁ começa com "www.", adicionamos também sem o "www."
-		// Se NÃO começa com "www.", adicionamos a versão com "www."
-		// Isso evita duplicar "www." (ex: "www.www.facebook.com")
-		if strings.HasPrefix(dominio, "www.") {
-			// O usuário passou "www.facebook.com", então adicionamos "facebook.com"
-			semWWW := strings.TrimPrefix(dominio, "www.")
-			secao.WriteString(fmt.Sprintf("0.0.0.0 %s\n", semWWW))
+		// Add the other form by removing an existing www. prefix or adding one
+		// if absent.
+		if strings.HasPrefix(domain, "www.") {
+			// For www.facebook.com, also add facebook.com.
+			withoutWWW := strings.TrimPrefix(domain, "www.")
+			section.WriteString(fmt.Sprintf("0.0.0.0 %s\n", withoutWWW))
 		} else {
-			// O usuário passou "facebook.com", então adicionamos "www.facebook.com"
-			secao.WriteString(fmt.Sprintf("0.0.0.0 www.%s\n", dominio))
+			// For facebook.com, also add www.facebook.com.
+			section.WriteString(fmt.Sprintf("0.0.0.0 www.%s\n", domain))
 		}
 	}
 
-	secao.WriteString(endMarker + "\n")
+	section.WriteString(endMarker + "\n")
 
-	// Passo 4: Juntar o conteúdo original (sem nossa seção antiga) com a nova seção.
-	// Garantimos que há uma quebra de linha entre o conteúdo existente e nossa seção
-	// para manter o arquivo organizado e legível.
-	conteudoFinal := conteudoLimpo
-	if !strings.HasSuffix(conteudoFinal, "\n") && conteudoFinal != "" {
-		conteudoFinal += "\n"
+	// Step 4. Append the replacement section to the original entries. Separate
+	// them with a newline if the original text lacked one.
+	finalContent := cleanContent
+	if !strings.HasSuffix(finalContent, "\n") && finalContent != "" {
+		finalContent += "\n"
 	}
-	conteudoFinal += secao.String()
+	finalContent += section.String()
 
-	// Passo 5: Gravar o arquivo de volta.
-	// Permissão 0644 significa:
-	//   - Dono (root): pode ler e escrever (6 = 4+2)
-	//   - Grupo: pode apenas ler (4)
-	//   - Outros: pode apenas ler (4)
-	// Essa é a permissão padrão do /etc/hosts na maioria das distribuições Linux.
-	if err := os.WriteFile(hostsPath, []byte(conteudoFinal), 0644); err != nil {
-		return fmt.Errorf("erro ao gravar o arquivo %s: %w", hostsPath, err)
+	// Step 5. Write the updated file. Mode 0644 gives the owner (root) read and
+	// write permissions (4+2), and the group and everyone else read permission
+	// (4).
+	if err := os.WriteFile(hostsPath, []byte(finalContent), 0644); err != nil {
+		return fmt.Errorf("could not write file %s: %w", hostsPath, err)
 	}
 
 	return nil
 }
 
-// RemoveHosts remove todos os bloqueios do Open Turkey do arquivo /etc/hosts.
-//
-// Essa função é chamada quando o período de bloqueio termina ou quando o
-// usuário desativa o bloqueador. Ela remove APENAS as linhas entre nossos
-// marcadores, preservando todo o restante do arquivo.
+// RemoveHosts clears the Open Turkey section from /etc/hosts when blocking ends.
+// Keep the rest of the file intact.
 func RemoveHosts() error {
-	// Passo 1: Ler o conteúdo atual.
-	conteudo, err := os.ReadFile(hostsPath)
+	// Step 1. Read the current contents.
+	content, err := os.ReadFile(hostsPath)
 	if err != nil {
-		return fmt.Errorf("erro ao ler o arquivo %s: %w", hostsPath, err)
+		return fmt.Errorf("could not read file %s: %w", hostsPath, err)
 	}
 
-	// Passo 2: Remover a seção do Open Turkey.
-	conteudoLimpo := removerSecaoOpenTurkey(string(conteudo))
+	// Step 2. Strip the Open Turkey section.
+	cleanContent := removeOpenTurkeySection(string(content))
 
-	// Passo 3: Gravar o arquivo de volta sem nossa seção.
-	if err := os.WriteFile(hostsPath, []byte(conteudoLimpo), 0644); err != nil {
-		return fmt.Errorf("erro ao gravar o arquivo %s: %w", hostsPath, err)
+	// Step 3. Write back the remaining entries.
+	if err := os.WriteFile(hostsPath, []byte(cleanContent), 0644); err != nil {
+		return fmt.Errorf("could not write file %s: %w", hostsPath, err)
 	}
 
 	return nil
 }
 
-// IsHostsApplied verifica se TODOS os domínios da lista estão bloqueados no /etc/hosts.
-//
-// Retorna true SOMENTE se:
-//  1. Os marcadores BEGIN/END do Open Turkey existem no arquivo
-//  2. TODOS os domínios esperados estão presentes na seção (tanto com quanto sem "www.")
-//
-// Se faltar QUALQUER domínio, retorna false. Isso é importante para detectar
-// se alguém editou manualmente o /etc/hosts tentando burlar o bloqueio.
+// IsHostsApplied checks for both Open Turkey markers and mappings for all
+// expected domains with and without www. A missing entry returns false so the
+// daemon can restore rules removed by a manual edit.
 func IsHostsApplied(domains []string) bool {
-	// Tentamos ler o arquivo. Se falhar (ex: sem permissão), consideramos
-	// que o bloqueio NÃO está aplicado, pois não temos como confirmar.
-	conteudo, err := os.ReadFile(hostsPath)
+	// A read error, for example a permission failure, means we cannot verify the
+	// block. Treat it as missing.
+	content, err := os.ReadFile(hostsPath)
 	if err != nil {
 		return false
 	}
 
-	texto := string(conteudo)
+	text := string(content)
 
-	// Verificação 1: Os marcadores existem?
-	// Se não existem, significa que o Open Turkey nunca escreveu nesse arquivo
-	// ou alguém removeu nossa seção manualmente.
-	if !strings.Contains(texto, beginMarker) || !strings.Contains(texto, endMarker) {
+	// Check 1. Missing markers mean Open Turkey has not written this file yet or
+	// someone removed its section.
+	if !strings.Contains(text, beginMarker) || !strings.Contains(text, endMarker) {
 		return false
 	}
 
-	// Verificação 2: Extrair apenas o conteúdo da nossa seção.
-	// Precisamos verificar os domínios DENTRO da seção, não no arquivo inteiro,
-	// porque o usuário pode ter entradas próprias com esses domínios fora da
-	// nossa seção (improvável, mas possível).
-	secao := extrairSecaoOpenTurkey(texto)
+	// Check 2. Extract only the managed section. An entry elsewhere in the file
+	// should not satisfy this check.
+	section := extractOpenTurkeySection(text)
 
-	// Verificação 3: Cada domínio esperado está presente?
-	for _, dominio := range domains {
-		dominio = NormalizarDominio(dominio)
-		if dominio == "" {
+	// Check 3. Look for every expected domain.
+	for _, domain := range domains {
+		domain = NormalizeDomain(domain)
+		if domain == "" {
 			continue
 		}
 
-		// Verificamos se a linha "0.0.0.0 dominio" existe na seção.
-		// Usamos a linha completa para evitar falsos positivos
-		// (ex: "facebook.com.br" casando com "facebook.com").
-		entradaPrincipal := fmt.Sprintf("0.0.0.0 %s", dominio)
-		if !strings.Contains(secao, entradaPrincipal) {
+		// Look for the address and domain together to reduce false matches from
+		// other hostnames containing the same domain.
+		primaryEntry := fmt.Sprintf("0.0.0.0 %s", domain)
+		if !strings.Contains(section, primaryEntry) {
 			return false
 		}
 
-		// Verificamos também a versão alternativa (com ou sem www.)
-		if strings.HasPrefix(dominio, "www.") {
-			semWWW := strings.TrimPrefix(dominio, "www.")
-			entradaAlternativa := fmt.Sprintf("0.0.0.0 %s", semWWW)
-			if !strings.Contains(secao, entradaAlternativa) {
+		// Also check the alternate spelling with or without www.
+		if strings.HasPrefix(domain, "www.") {
+			withoutWWW := strings.TrimPrefix(domain, "www.")
+			alternateEntry := fmt.Sprintf("0.0.0.0 %s", withoutWWW)
+			if !strings.Contains(section, alternateEntry) {
 				return false
 			}
 		} else {
-			entradaComWWW := fmt.Sprintf("0.0.0.0 www.%s", dominio)
-			if !strings.Contains(secao, entradaComWWW) {
+			wwwEntry := fmt.Sprintf("0.0.0.0 www.%s", domain)
+			if !strings.Contains(section, wwwEntry) {
 				return false
 			}
 		}
@@ -227,80 +191,70 @@ func IsHostsApplied(domains []string) bool {
 	return true
 }
 
-// removerSecaoOpenTurkey remove tudo entre os marcadores BEGIN e END (inclusive).
+// removeOpenTurkeySection strips the managed lines and both markers. ApplyHosts
+// uses it before rewriting the section and RemoveHosts uses it to clear
+// blocking.
 //
-// Essa é uma função auxiliar usada tanto por ApplyHosts (para limpar antes de
-// reescrever) quanto por RemoveHosts (para remover o bloqueio).
-//
-// O algoritmo percorre o arquivo linha por linha:
-//   - Enquanto estiver FORA dos marcadores, mantém a linha
-//   - Quando encontra o BEGIN, começa a pular linhas
-//   - Quando encontra o END, para de pular (e pula o próprio END também)
-//   - Tudo que sobrou é o conteúdo original do sistema, intocado
-func removerSecaoOpenTurkey(conteudo string) string {
-	linhas := strings.Split(conteudo, "\n")
-	var resultado []string
+// Scan line by line. Keep lines outside the section, start skipping at BEGIN and
+// resume after END. This preserves the original system entries.
+func removeOpenTurkeySection(content string) string {
+	lines := strings.Split(content, "\n")
+	var result []string
 
-	// dentroSecao funciona como uma "chave liga/desliga":
-	// false = estamos fora da seção do Open Turkey (manter a linha)
-	// true = estamos dentro da seção (pular a linha)
-	dentroSecao := false
+	// The inSection flag acts as a switch. Keep lines while false and skip them
+	// while true.
+	inSection := false
 
-	for _, linha := range linhas {
-		// Encontramos o início da nossa seção — a partir daqui, pulamos tudo
-		if strings.TrimSpace(linha) == beginMarker {
-			dentroSecao = true
+	for _, line := range lines {
+		// Start skipping at the opening marker.
+		if strings.TrimSpace(line) == beginMarker {
+			inSection = true
 			continue
 		}
 
-		// Encontramos o fim da nossa seção — voltamos a manter as linhas
-		if strings.TrimSpace(linha) == endMarker {
-			dentroSecao = false
+		// Resume keeping lines after the closing marker.
+		if strings.TrimSpace(line) == endMarker {
+			inSection = false
 			continue
 		}
 
-		// Se estamos fora da seção, mantemos a linha normalmente
-		if !dentroSecao {
-			resultado = append(resultado, linha)
+		// Keep lines outside the managed section.
+		if !inSection {
+			result = append(result, line)
 		}
 	}
 
-	// Juntamos as linhas de volta em um texto único.
-	// Removemos linhas em branco extras do final para manter o arquivo limpo.
-	textoFinal := strings.Join(resultado, "\n")
-	textoFinal = strings.TrimRight(textoFinal, "\n")
+	// Join the remaining lines and strip extra trailing blank lines.
+	finalText := strings.Join(result, "\n")
+	finalText = strings.TrimRight(finalText, "\n")
 
-	// Se o arquivo original não estava vazio, garantimos que termina com
-	// uma quebra de linha (convenção Unix — arquivos de texto devem terminar
-	// com newline para que ferramentas como "cat" funcionem corretamente).
-	if textoFinal != "" {
-		textoFinal += "\n"
+	// Follow the Unix convention of ending a nonempty text file with a newline.
+	if finalText != "" {
+		finalText += "\n"
 	}
 
-	return textoFinal
+	return finalText
 }
 
-// extrairSecaoOpenTurkey retorna apenas o conteúdo entre os marcadores.
-//
-// Usada por IsHostsApplied para verificar quais domínios estão bloqueados
-// sem se confundir com entradas fora da nossa seção.
-func extrairSecaoOpenTurkey(conteudo string) string {
-	linhas := strings.Split(conteudo, "\n")
-	var secao []string
-	dentroSecao := false
+// extractOpenTurkeySection returns only the text between the markers.
+// IsHostsApplied uses it to check the domains under Open Turkey's control.
+func extractOpenTurkeySection(content string) string {
+	lines := strings.Split(content, "\n")
+	var section []string
+	inSection := false
 
-	for _, linha := range linhas {
-		if strings.TrimSpace(linha) == beginMarker {
-			dentroSecao = true
+	for _, line := range lines {
+		if strings.TrimSpace(line) == beginMarker {
+			inSection = true
 			continue
 		}
-		if strings.TrimSpace(linha) == endMarker {
-			break // Encontrou o fim, não precisa continuar
+		if strings.TrimSpace(line) == endMarker {
+			break // Stop at the end marker.
 		}
-		if dentroSecao {
-			secao = append(secao, linha)
+		if inSection {
+			section = append(section, line)
 		}
 	}
 
-	return strings.Join(secao, "\n")
+	return strings.Join(section, "\n")
 }
