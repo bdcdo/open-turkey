@@ -1,36 +1,30 @@
-// control.go — Comandos de controle de blocos: start, stop, unlock, status.
+// These commands control the life cycle of a block.
 //
-// Este arquivo implementa os comandos que controlam o CICLO DE VIDA de um bloco:
+//	open-turkey start <block>    Activate site and app blocking
+//	open-turkey stop <block>     Deactivate an unlocked block
+//	open-turkey unlock <block>   Complete a typing challenge to deactivate
+//	open-turkey status           Show all blocks
 //
-//   open-turkey start <bloco>   → Ativa um bloco (começa a bloquear sites/apps)
-//   open-turkey stop <bloco>    → Desativa um bloco (para de bloquear)
-//   open-turkey unlock <bloco>  → Desbloqueia um bloco travado via desafio de digitação
-//   open-turkey status          → Mostra o status de todos os blocos
+// How does activation work?
 //
-// COMO FUNCIONA A ATIVAÇÃO DE UM BLOCO?
-// -------------------------------------
-// Quando o usuário executa "open-turkey start redes-sociais", o sistema:
-//  1. Marca o bloco como ativo no banco de dados
-//  2. Coleta TODOS os domínios de TODOS os blocos ativos (não só o novo)
-//  3. Aplica as 4 camadas de bloqueio:
-//     - /etc/hosts (bloqueia DNS local)
-//     - Firewall iptables (bloqueia conexões de rede)
-//     - Políticas de navegador (bloqueia no Firefox/Chrome/Chromium)
-//     - Mata processos bloqueados (fecha apps como Discord, Slack, etc.)
+// When a user runs "open-turkey start social-media", Open Turkey marks the block
+// active in the database and collects the domains and apps from every active
+// block. It updates local name resolution in /etc/hosts, filters network
+// connections with iptables, sets browser policies for Firefox and
+// Chromium-based browsers and terminates blocked processes such as Discord and
+// Slack.
 //
-// Por que reaplicar TODAS as camadas e não só a do bloco novo?
-// Porque as camadas são "globais" — o /etc/hosts, por exemplo, tem UMA seção
-// do Open Turkey com TODOS os domínios bloqueados. Não dá pra adicionar
-// domínios incrementalmente sem risco de inconsistência. É mais seguro
-// recriar tudo do zero a cada mudança.
+// Why rebuild all four layers?
 //
-// O QUE É O "LOCK" (TRAVA)?
-// --------------------------
-// Quando o usuário ativa um bloco com --lock, ele está dizendo: "eu sei que
-// vou tentar me sabotar, então torna difícil desativar esse bloqueio".
-// O bloco travado só pode ser desativado via o comando "unlock", que exige
-// digitar uma string aleatória enorme (o "desafio de digitação"). Isso cria
-// atrito suficiente para que o impulso de "preciso ver o Instagram" passe.
+// The layers are global. For example, one Open Turkey section in /etc/hosts
+// lists every blocked domain. Rebuilding it from the complete list on each
+// change reduces the risk of inconsistent incremental updates.
+//
+// What does the lock do?
+//
+// With --lock, users deliberately make a block harder to disable. The unlock
+// command requires them to type a long random string. The hope is that an
+// impulse to check Instagram will pass before they finish typing.
 package cli
 
 import (
@@ -43,521 +37,453 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// ============================================================================
-// startCmd — Ativar um bloco de bloqueio
-// ============================================================================
+// Activating a block
 
-// startCmd ativa um bloco cadastrado no banco de dados.
+// startCmd activates a block stored in the database.
 //
-// Uso: open-turkey start <nome-do-bloco> [--lock] [--lock-chars N]
+//	open-turkey start <block> [--lock] [--lock-chars N]
 //
-// Exemplos:
-//   open-turkey start redes-sociais              → ativa sem trava
-//   open-turkey start redes-sociais --lock       → ativa com trava (300 chars padrão)
-//   open-turkey start redes-sociais --lock --lock-chars 500  → trava com 500 chars
+// For example, start the same block without a lock, with the default
+// 300-character challenge or with a 500-character challenge.
 //
-// Flags:
-//   --lock         Trava o bloco para que não possa ser desativado com "stop".
-//                  O usuário precisará usar "unlock" com desafio de digitação.
-//   --lock-chars   Quantidade de caracteres aleatórios do desafio de desbloqueio.
-//                  Padrão: 300. Quanto mais, mais difícil de desbloquear.
+//	open-turkey start social-media
+//	open-turkey start social-media --lock
+//	open-turkey start social-media --lock --lock-chars 500
+//
+// The --lock flag prevents stop and requires the unlock typing challenge. The
+// --lock-chars flag sets the number of random characters. A longer challenge
+// takes more effort.
 var startCmd = &cobra.Command{
-	Use:   "start [bloco]",
-	Short: "Ativar um bloco de bloqueio",
+	Use:   "start <block>",
+	Short: "Activate a block",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// Extraímos o nome do bloco do primeiro argumento.
-		// O Cobra já garantiu que temos exatamente 1 argumento (ExactArgs(1)).
-		nomeBLoco := args[0]
+		// Cobra's ExactArgs(1) has already checked that the block name is the
+		// only positional argument.
+		blockName := args[0]
 
-		// Lemos as flags --lock e --lock-chars.
-		// cmd.Flags().GetBool/GetInt retornam o valor da flag e um possível erro
-		// de parsing (improvável, pois o Cobra valida os tipos automaticamente).
-		usarTrava, err := cmd.Flags().GetBool("lock")
+		// Read --lock and --lock-chars. GetBool and GetInt return the flag value
+		// and any error.
+		useLock, err := cmd.Flags().GetBool("lock")
 		if err != nil {
-			return fmt.Errorf("erro ao ler flag --lock: %w", err)
+			return fmt.Errorf("could not read --lock: %w", err)
 		}
 
-		charsDesbloqueio, err := cmd.Flags().GetInt("lock-chars")
+		challengeLength, err := cmd.Flags().GetInt("lock-chars")
 		if err != nil {
-			return fmt.Errorf("erro ao ler flag --lock-chars: %w", err)
+			return fmt.Errorf("could not read --lock-chars: %w", err)
 		}
 
-		// --- Passo 1: Abrir o banco de dados ---
-		// openDB() é uma função auxiliar definida em block.go que abre o banco
-		// SQLite no caminho padrão (/var/lib/open-turkey/open-turkey.db).
+		// Step 1. Open SQLite using the openDB helper from block.go.
 		database, err := openDB()
 		if err != nil {
 			return err
 		}
-		// defer garante que o banco será fechado quando a função terminar,
-		// mesmo se um erro ocorrer no meio do caminho. É o equivalente ao
-		// "finally" de outras linguagens.
+		// Close the connection on return, including error returns.
 		defer database.Close()
 
-		// --- Passo 2: Verificar se o bloco existe e tem sites/apps ---
-		// Precisamos confirmar que o bloco existe antes de tentar ativá-lo.
-		// Também verificamos se ele tem pelo menos um site ou app configurado,
-		// pois ativar um bloco vazio não faz sentido.
-		detalhe, err := database.GetBlock(nomeBLoco)
+		// Step 2. Look up the block and verify that it contains sites or apps.
+		// Activating an empty block would have no effect.
+		detail, err := database.GetBlock(blockName)
 		if err != nil {
 			return err
 		}
 
-		if len(detalhe.Sites) == 0 && len(detalhe.Apps) == 0 {
-			return fmt.Errorf("bloco '%s' não tem sites nem apps configurados. Adicione com 'open-turkey block add-site' ou 'open-turkey block add-app'", nomeBLoco)
+		if len(detail.Sites) == 0 && len(detail.Apps) == 0 {
+			return fmt.Errorf("block '%s' has no sites or apps. Use 'open-turkey block add-site' or 'open-turkey block add-app' first", blockName)
 		}
 
-		// --- Passo 3: Verificar se já está ativo ---
-		// Se o bloco já está ativo, não faz sentido ativar de novo.
-		// Informamos o usuário para evitar confusão.
-		if detalhe.Active {
-			return fmt.Errorf("bloco '%s' já está ativo", nomeBLoco)
+		// Step 3. Explain why an already active block cannot be activated again.
+		if detail.Active {
+			return fmt.Errorf("block '%s' is already active", blockName)
 		}
 
-		// --- Passo 4: Ativar o bloco no banco de dados ---
-		// Se --lock não foi passado, lockChars fica como 0 (sem trava).
-		// Se --lock foi passado, usamos o valor de --lock-chars (padrão 300).
+		// Step 4. Record activation in the database. Without --lock the
+		// challenge length stays at zero.
 		lockChars := 0
-		if usarTrava {
-			lockChars = charsDesbloqueio
+		if useLock {
+			lockChars = challengeLength
 		}
 
-		if err := database.ActivateBlock(nomeBLoco, usarTrava, lockChars); err != nil {
+		if err := database.ActivateBlock(blockName, useLock, lockChars); err != nil {
 			return err
 		}
 
-		// --- Passo 5: Coletar TODOS os domínios e apps de TODOS os blocos ativos ---
-		// Precisamos de todos os domínios porque as camadas de bloqueio são globais.
-		// Se o bloco "redes-sociais" bloqueia facebook.com e o bloco "jogos" bloqueia
-		// steam.com, precisamos aplicar AMBOS no /etc/hosts, firewall, etc.
-		dominios, err := database.GetAllBlockedDomains()
+		// Step 5. Collect domains and apps from all active blocks. The layers
+		// are global. If social-media blocks facebook.com and games blocks
+		// steam.com, both domains must appear in /etc/hosts, firewall rules and
+		// browser policies.
+		domains, err := database.GetAllBlockedDomains()
 		if err != nil {
-			return fmt.Errorf("erro ao buscar domínios bloqueados: %w", err)
+			return fmt.Errorf("could not retrieve blocked domains: %w", err)
 		}
 
 		apps, err := database.GetAllBlockedApps()
 		if err != nil {
-			return fmt.Errorf("erro ao buscar apps bloqueados: %w", err)
+			return fmt.Errorf("could not retrieve blocked apps: %w", err)
 		}
 
-		// --- Passo 6: Aplicar as 4 camadas de bloqueio ---
-		// Cada camada é um mecanismo diferente de bloqueio que funciona
-		// independentemente dos outros. Juntas, tornam muito difícil burlar.
+		// Step 6. Apply four independent layers. Each uses a different
+		// mechanism, making them harder to circumvent together.
 
-		// Camada 1: /etc/hosts — redireciona domínios para 0.0.0.0 (IP inválido).
-		// É a primeira linha de defesa e afeta TODOS os programas do sistema.
-		if err := blocker.ApplyHosts(dominios); err != nil {
-			return fmt.Errorf("erro ao aplicar bloqueio no /etc/hosts: %w", err)
+		// Layer 1. Map blocked domains to the unspecified address 0.0.0.0 in
+		// /etc/hosts for programs using local name resolution.
+		if err := blocker.ApplyHosts(domains); err != nil {
+			return fmt.Errorf("could not apply /etc/hosts entries: %w", err)
 		}
 
-		// Camada 2: iptables (firewall) — bloqueia pacotes de rede para os IPs dos sites.
-		// Funciona mesmo se o usuário encontrar o IP real e tentar acessar diretamente.
-		if err := blocker.ApplyFirewall(dominios); err != nil {
-			return fmt.Errorf("erro ao aplicar bloqueio no firewall: %w", err)
+		// Layer 2. Use iptables to drop network packets to blocked IP addresses,
+		// even for direct connections.
+		if err := blocker.ApplyFirewall(domains); err != nil {
+			return fmt.Errorf("could not apply firewall rules: %w", err)
 		}
 
-		// Camada 3: Políticas de navegador — bloqueia diretamente no Firefox/Chrome/Chromium.
-		// O navegador mostra uma página "Bloqueado pela política da organização".
-		if err := blocker.ApplyBrowserPolicies(dominios); err != nil {
-			return fmt.Errorf("erro ao aplicar políticas de navegador: %w", err)
+		// Layer 3. Set Firefox and Chromium-based browser policies so the
+		// browser displays a managed block page.
+		if err := blocker.ApplyBrowserPolicies(domains); err != nil {
+			return fmt.Errorf("could not apply browser policies: %w", err)
 		}
 
-		// Camada 4: Matar processos — encerra apps bloqueados que estejam rodando.
-		// Usa SIGKILL (sinal 9) para garantir que o processo morra imediatamente.
+		// Layer 4. Terminate running blocked apps with SIGKILL (signal 9), which
+		// processes cannot catch.
 		if len(apps) > 0 {
 			blocker.KillBlocked(apps)
 		}
 
-		// --- Passo 7: Mensagem de sucesso ---
-		// Informamos se o bloco foi ativado com ou sem trava.
-		if usarTrava {
-			fmt.Printf("Bloco '%s' ativado com sucesso [TRAVADO - %d chars para desbloquear]\n", nomeBLoco, lockChars)
+		// Step 7. Report successful activation and whether the block is locked.
+		if useLock {
+			fmt.Printf("Activated block '%s' [LOCKED - %d characters to unlock]\n", blockName, lockChars)
 		} else {
-			fmt.Printf("Bloco '%s' ativado com sucesso\n", nomeBLoco)
+			fmt.Printf("Activated block '%s'\n", blockName)
 		}
 
 		return nil
 	},
 }
 
-// ============================================================================
-// stopCmd — Desativar um bloco de bloqueio
-// ============================================================================
+// Deactivating a block
 
-// stopCmd desativa um bloco que está ativo.
+// stopCmd deactivates an active block.
 //
-// Uso: open-turkey stop <nome-do-bloco>
+//	open-turkey stop <block>
 //
-// IMPORTANTE: Se o bloco estiver travado (--lock), o "stop" será recusado.
-// O usuário precisará usar "open-turkey unlock <bloco>" para desbloquear
-// primeiro. Isso é intencional — a trava existe para impedir desativação impulsiva.
+// A block started with --lock rejects stop. The user must run "open-turkey
+// unlock <block>" and complete the challenge to discourage impulsive
+// deactivation.
 //
-// Após desativar, o sistema reaplicar as camadas com os domínios restantes
-// (de outros blocos ativos). Se nenhum bloco permanecer ativo, TODAS as
-// camadas de bloqueio são removidas completamente.
+// After deactivation, rebuild the enforcement layers from the remaining active
+// blocks. Clear all layers if no active blocks remain.
 var stopCmd = &cobra.Command{
-	Use:   "stop [bloco]",
-	Short: "Desativar um bloco de bloqueio",
+	Use:   "stop <block>",
+	Short: "Deactivate a block",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		nomeBLoco := args[0]
+		blockName := args[0]
 
-		// --- Passo 1: Abrir o banco de dados ---
+		// Step 1. Open the database.
 		database, err := openDB()
 		if err != nil {
 			return err
 		}
 		defer database.Close()
 
-		// --- Passo 2: Verificar se o bloco está ativo ---
-		// Não faz sentido desativar algo que não está ativo.
-		ativo, err := database.IsBlockActive(nomeBLoco)
+		// Step 2. Only active blocks can be stopped.
+		active, err := database.IsBlockActive(blockName)
 		if err != nil {
 			return err
 		}
-		if !ativo {
-			return fmt.Errorf("bloco '%s' não está ativo", nomeBLoco)
+		if !active {
+			return fmt.Errorf("block '%s' is inactive", blockName)
 		}
 
-		// --- Passo 3: Verificar se o bloco está travado ---
-		// Se está travado, o usuário NÃO pode usar "stop". Precisa usar "unlock"
-		// que exige digitar uma string aleatória enorme (desafio de digitação).
-		// Isso é o mecanismo de "atrito" que impede desativação por impulso.
-		travado, err := database.IsBlockLocked(nomeBLoco)
+		// Step 3. Direct users to unlock if the block is locked. This prevents
+		// stop from bypassing the typing challenge.
+		locked, err := database.IsBlockLocked(blockName)
 		if err != nil {
 			return err
 		}
-		if travado {
-			return fmt.Errorf("bloco '%s' está travado. Use 'open-turkey unlock' primeiro", nomeBLoco)
+		if locked {
+			return fmt.Errorf("block '%s' is locked. Use 'open-turkey unlock' first", blockName)
 		}
 
-		// --- Passo 4: Desativar o bloco no banco de dados ---
-		if err := database.DeactivateBlock(nomeBLoco); err != nil {
+		// Step 4. Deactivate the block in the database.
+		if err := database.DeactivateBlock(blockName); err != nil {
 			return err
 		}
 
-		// --- Passo 5: Reaplicar ou remover as camadas de bloqueio ---
-		// Após desativar um bloco, precisamos atualizar as camadas de bloqueio.
-		// Existem dois cenários possíveis:
-		//
-		// Cenário A: Ainda há outros blocos ativos.
-		//   → Reaplicamos TODAS as camadas com os domínios/apps restantes.
-		//
-		// Cenário B: Não há mais nenhum bloco ativo.
-		//   → Removemos TODAS as camadas de bloqueio completamente.
-		if err := reaplicarOuRemoverCamadas(database); err != nil {
+		// Step 5. Update the enforcement layers for any remaining blocks or
+		// clear them if this was the last one.
+		if err := refreshEnforcement(database); err != nil {
 			return err
 		}
 
-		fmt.Printf("Bloco '%s' desativado com sucesso\n", nomeBLoco)
+		fmt.Printf("Deactivated block '%s'\n", blockName)
 		return nil
 	},
 }
 
-// ============================================================================
-// unlockCmd — Desbloquear um bloco travado via desafio de digitação
-// ============================================================================
+// Unlocking a block
 
-// unlockCmd permite desativar um bloco que foi ativado com --lock.
+// unlockCmd deactivates a block started with --lock.
 //
-// Uso: open-turkey unlock <nome-do-bloco>
+//	open-turkey unlock <block>
 //
-// O fluxo é:
-//  1. Verificar se o bloco está ativo e travado
-//  2. Gerar uma string aleatória com N caracteres (definido na ativação)
-//  3. O usuário precisa digitar a string EXATAMENTE igual
-//  4. Se acertar: o bloco é desativado
-//  5. Se errar: o bloqueio permanece
+// First verify that the block is active and locked. Generate a random string of
+// the length set at activation. The user must type it exactly. A match
+// deactivates the block and a mismatch leaves it in force.
 //
-// Este comando é a ÚNICA forma de desativar um bloco travado. Foi projetado
-// para ser chato e demorado de propósito — o objetivo é que o impulso de
-// desbloquear passe antes do usuário terminar de digitar.
+// This is the only CLI command for deactivating a locked block. The task
+// deliberately takes time so the impulse to unlock can pass.
 var unlockCmd = &cobra.Command{
-	Use:   "unlock [bloco]",
-	Short: "Desbloquear um bloco travado via desafio de digitação",
+	Use:   "unlock <block>",
+	Short: "Complete a typing challenge to unlock and deactivate a block",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		nomeBLoco := args[0]
+		blockName := args[0]
 
-		// --- Passo 1: Abrir o banco de dados ---
+		// Step 1. Open the database.
 		database, err := openDB()
 		if err != nil {
 			return err
 		}
 		defer database.Close()
 
-		// --- Passo 2: Verificar se o bloco está ativo ---
-		// Não faz sentido desbloquear algo que não está ativo.
-		ativo, err := database.IsBlockActive(nomeBLoco)
+		// Step 2. Only active blocks can be unlocked.
+		active, err := database.IsBlockActive(blockName)
 		if err != nil {
 			return err
 		}
-		if !ativo {
-			return fmt.Errorf("bloco '%s' não está ativo", nomeBLoco)
+		if !active {
+			return fmt.Errorf("block '%s' is inactive", blockName)
 		}
 
-		// --- Passo 3: Verificar se o bloco está realmente travado ---
-		// Se não está travado, o usuário pode simplesmente usar "stop".
-		travado, err := database.IsBlockLocked(nomeBLoco)
+		// Step 3. If the block is already unlocked, the user can simply run
+		// stop.
+		locked, err := database.IsBlockLocked(blockName)
 		if err != nil {
 			return err
 		}
-		if !travado {
-			return fmt.Errorf("bloco '%s' não está travado. Use 'open-turkey stop' para desativar", nomeBLoco)
+		if !locked {
+			return fmt.Errorf("block '%s' is unlocked. Use 'open-turkey stop' to deactivate it", blockName)
 		}
 
-		// --- Passo 4: Obter o número de caracteres do desafio ---
-		// O valor de lock_chars foi definido quando o bloco foi ativado com --lock.
-		// É armazenado no banco para que saibamos quantos caracteres gerar.
-		detalhe, err := database.GetBlock(nomeBLoco)
+		// Step 4. Read the challenge length saved in lock_chars at activation.
+		detail, err := database.GetBlock(blockName)
 		if err != nil {
 			return err
 		}
 
-		// --- Passo 5: Executar o desafio de digitação ---
-		// RunChallenge gera uma string aleatória, mostra para o usuário,
-		// lê o que ele digitou e compara caractere por caractere.
-		// Retorna true se o desafio foi completado com sucesso.
-		sucesso, err := lock.RunChallenge(detalhe.LockChars)
+		// Step 5. RunChallenge generates a random string, displays it, reads the
+		// user's input and compares each character. It returns true on success.
+		success, err := lock.RunChallenge(detail.LockChars)
 		if err != nil {
-			return fmt.Errorf("erro ao executar desafio de desbloqueio: %w", err)
+			return fmt.Errorf("could not run the unlock challenge: %w", err)
 		}
 
-		// --- Passo 6: Se falhou, o bloqueio permanece ---
-		if !sucesso {
-			fmt.Println("Desbloqueio falhou. O bloco permanece ativo e travado.")
+		// Step 6. Leave the lock in place if the challenge fails.
+		if !success {
+			fmt.Println("Unlock failed. The block remains active and locked.")
 			os.Exit(1)
 		}
 
-		// --- Passo 7: Desafio bem-sucedido — desativar o bloco ---
-		if err := database.DeactivateBlock(nomeBLoco); err != nil {
+		// Step 7. Deactivate the block after a successful challenge.
+		if err := database.DeactivateBlock(blockName); err != nil {
 			return err
 		}
 
-		// --- Passo 8: Reaplicar ou remover camadas (mesma lógica do stop) ---
-		if err := reaplicarOuRemoverCamadas(database); err != nil {
+		// Step 8. Refresh or clear enforcement just as stop does.
+		if err := refreshEnforcement(database); err != nil {
 			return err
 		}
 
-		fmt.Printf("Bloco '%s' desbloqueado e desativado com sucesso\n", nomeBLoco)
+		fmt.Printf("Unlocked and deactivated block '%s'\n", blockName)
 		return nil
 	},
 }
 
-// ============================================================================
-// statusCmd — Mostrar status de todos os blocos
-// ============================================================================
+// Displaying block status
 
-// statusCmd exibe um resumo do estado atual de todos os blocos cadastrados.
+// statusCmd summarizes all blocks in one view so users do not have to inspect
+// each block individually.
 //
-// Uso: open-turkey status
+//	open-turkey status
 //
-// Exemplo de saída:
+// Example output
 //
-//   === Status do Open Turkey ===
+//	=== Open Turkey status ===
 //
-//   Blocos ativos:
-//     redes-sociais [TRAVADO - 300 chars]
-//     jogos
+//	Active blocks:
+//	  social-media [LOCKED - 300 characters]
+//	  games
 //
-//   Blocos inativos:
-//     trabalho
+//	Inactive blocks:
+//	  work
 //
-//   Total: 3 blocos (2 ativos, 1 inativo)
-//
-// Este comando é útil para ter uma visão geral rápida sem precisar
-// inspecionar cada bloco individualmente.
+//	Total: 3 (2 active, 1 inactive)
 var statusCmd = &cobra.Command{
 	Use:   "status",
-	Short: "Mostrar status de todos os blocos",
+	Short: "Show the status of all blocks",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// --- Passo 1: Abrir o banco de dados ---
+		// Step 1. Open the database.
 		database, err := openDB()
 		if err != nil {
 			return err
 		}
 		defer database.Close()
 
-		// --- Passo 2: Buscar todos os blocos cadastrados ---
-		// ListBlocks retorna todos os blocos com contagem de sites/apps.
-		blocos, err := database.ListBlocks()
+		// Step 2. ListBlocks retrieves all configured blocks with their site and
+		// app counts.
+		blocks, err := database.ListBlocks()
 		if err != nil {
 			return err
 		}
 
-		// Se não há blocos cadastrados, avisamos o usuário.
-		if len(blocos) == 0 {
-			fmt.Println("Nenhum bloco cadastrado. Crie um com 'open-turkey block create'.")
+		// Tell the user how to create the first block if the list is empty.
+		if len(blocks) == 0 {
+			fmt.Println("No blocks configured. Create one with 'open-turkey block create'.")
 			return nil
 		}
 
-		// --- Passo 3: Buscar informações de ativação de cada bloco ---
-		// Precisamos saber quais blocos estão ativos e se estão travados.
-		// Para isso, consultamos GetBlock para cada bloco, que traz o status
-		// completo (ativo, travado, lock_chars).
-		//
-		// Separamos os blocos em duas listas: ativos e inativos.
-		// Cada bloco ativo vira uma string formatada com ou sem "[TRAVADO]".
-		var blocosAtivos []string
-		var blocosInativos []string
+		// Step 3. GetBlock supplies the activation state, lock status and
+		// challenge length for each block. Sort the display lines into active
+		// and inactive lists and mark locked blocks with [LOCKED].
+		var activeBlocks []string
+		var inactiveBlocks []string
 
-		for _, bloco := range blocos {
-			// GetBlock retorna detalhes completos incluindo Active, Locked, LockChars.
-			detalhe, err := database.GetBlock(bloco.Name)
+		for _, block := range blocks {
+			// Read the complete details, including Active, Locked and LockChars.
+			detail, err := database.GetBlock(block.Name)
 			if err != nil {
 				return err
 			}
 
-			if detalhe.Active {
-				// Se está ativo, formatamos com informação de trava (se houver).
-				if detalhe.Locked {
-					blocosAtivos = append(blocosAtivos, fmt.Sprintf("  %s [TRAVADO - %d chars]", detalhe.Name, detalhe.LockChars))
+			if detail.Active {
+				// For active blocks, include lock information when applicable.
+				if detail.Locked {
+					activeBlocks = append(activeBlocks, fmt.Sprintf("  %s [LOCKED - %d characters]", detail.Name, detail.LockChars))
 				} else {
-					blocosAtivos = append(blocosAtivos, fmt.Sprintf("  %s", detalhe.Name))
+					activeBlocks = append(activeBlocks, fmt.Sprintf("  %s", detail.Name))
 				}
 			} else {
-				blocosInativos = append(blocosInativos, fmt.Sprintf("  %s", detalhe.Name))
+				inactiveBlocks = append(inactiveBlocks, fmt.Sprintf("  %s", detail.Name))
 			}
 		}
 
-		// --- Passo 4: Imprimir o relatório formatado ---
-		fmt.Println("=== Status do Open Turkey ===")
+		// Step 4. Print the formatted report.
+		fmt.Println("=== Open Turkey status ===")
 		fmt.Println()
 
-		// Seção de blocos ativos.
-		fmt.Println("Blocos ativos:")
-		if len(blocosAtivos) == 0 {
-			fmt.Println("  (nenhum)")
+		// Active blocks.
+		fmt.Println("Active blocks:")
+		if len(activeBlocks) == 0 {
+			fmt.Println("  (none)")
 		} else {
-			for _, linha := range blocosAtivos {
-				fmt.Println(linha)
+			for _, line := range activeBlocks {
+				fmt.Println(line)
 			}
 		}
 
 		fmt.Println()
 
-		// Seção de blocos inativos.
-		fmt.Println("Blocos inativos:")
-		if len(blocosInativos) == 0 {
-			fmt.Println("  (nenhum)")
+		// Inactive blocks.
+		fmt.Println("Inactive blocks:")
+		if len(inactiveBlocks) == 0 {
+			fmt.Println("  (none)")
 		} else {
-			for _, linha := range blocosInativos {
-				fmt.Println(linha)
+			for _, line := range inactiveBlocks {
+				fmt.Println(line)
 			}
 		}
 
 		fmt.Println()
 
-		// Linha de totais.
-		totalAtivos := len(blocosAtivos)
-		totalInativos := len(blocosInativos)
-		total := totalAtivos + totalInativos
-		fmt.Printf("Total: %d blocos (%d ativos, %d inativo)\n", total, totalAtivos, totalInativos)
+		// Totals.
+		activeCount := len(activeBlocks)
+		inactiveCount := len(inactiveBlocks)
+		total := activeCount + inactiveCount
+		fmt.Printf("Total: %d (%d active, %d inactive)\n", total, activeCount, inactiveCount)
 
 		return nil
 	},
 }
 
-// ============================================================================
-// Funções auxiliares
-// ============================================================================
+// Helpers
 
-// reaplicarOuRemoverCamadas atualiza as camadas de bloqueio após uma desativação.
+// refreshEnforcement updates blocking after an edit or deactivation. The stop
+// and unlock commands share this logic.
 //
-// Esta função centraliza a lógica comum entre stopCmd e unlockCmd:
-// após desativar um bloco, precisamos decidir se reaplicamos as camadas
-// com os domínios restantes ou se removemos tudo.
-//
-// Dois cenários possíveis:
-//
-//  1. Ainda existem blocos ativos: reaplicamos todas as 4 camadas com os
-//     domínios/apps dos blocos que permaneceram ativos. Isso garante que
-//     os outros bloqueios continuem funcionando.
-//
-//  2. Nenhum bloco ativo restante: removemos todas as camadas completamente.
-//     O sistema volta ao estado "livre" — nenhum site ou app bloqueado.
-func reaplicarOuRemoverCamadas(database *db.DB) error {
-	// Buscamos os domínios e apps restantes (dos blocos que ainda estão ativos).
-	dominios, err := database.GetAllBlockedDomains()
+// If any blocks remain active, rebuild all four layers with their combined
+// domains and apps so those blocks continue working. If no blocks remain active,
+// clear all layers so Open Turkey no longer blocks any sites or apps.
+func refreshEnforcement(database *db.DB) error {
+	// Retrieve the domains and apps from the remaining active blocks.
+	domains, err := database.GetAllBlockedDomains()
 	if err != nil {
-		return fmt.Errorf("erro ao buscar domínios bloqueados restantes: %w", err)
+		return fmt.Errorf("could not retrieve remaining blocked domains: %w", err)
 	}
 
 	apps, err := database.GetAllBlockedApps()
 	if err != nil {
-		return fmt.Errorf("erro ao buscar apps bloqueados restantes: %w", err)
+		return fmt.Errorf("could not retrieve remaining blocked apps: %w", err)
 	}
 
-	// Buscamos os blocos ativos para saber se ainda há algum.
-	blocosAtivos, err := database.GetActiveBlocks()
+	// Check whether any blocks are still active.
+	activeBlocks, err := database.GetActiveBlocks()
 	if err != nil {
-		return fmt.Errorf("erro ao buscar blocos ativos: %w", err)
+		return fmt.Errorf("could not retrieve active blocks: %w", err)
 	}
 
-	if len(blocosAtivos) > 0 {
-		// Cenário 1: Ainda há blocos ativos — reaplicar todas as camadas.
-		// Recriamos tudo do zero com os domínios restantes para garantir
-		// consistência. É mais seguro que tentar remover domínios individualmente.
+	if len(activeBlocks) > 0 {
+		// Rebuild all layers from scratch with the remaining rules.
 
-		if err := blocker.ApplyHosts(dominios); err != nil {
-			return fmt.Errorf("erro ao reaplicar bloqueio no /etc/hosts: %w", err)
+		if err := blocker.ApplyHosts(domains); err != nil {
+			return fmt.Errorf("could not reapply /etc/hosts entries: %w", err)
 		}
 
-		if err := blocker.ApplyFirewall(dominios); err != nil {
-			return fmt.Errorf("erro ao reaplicar bloqueio no firewall: %w", err)
+		if err := blocker.ApplyFirewall(domains); err != nil {
+			return fmt.Errorf("could not reapply firewall rules: %w", err)
 		}
 
-		if err := blocker.ApplyBrowserPolicies(dominios); err != nil {
-			return fmt.Errorf("erro ao reaplicar políticas de navegador: %w", err)
+		if err := blocker.ApplyBrowserPolicies(domains); err != nil {
+			return fmt.Errorf("could not reapply browser policies: %w", err)
 		}
 
-		// Matar processos dos blocos que ainda estão ativos.
+		// Terminate processes for apps that are still blocked.
 		if len(apps) > 0 {
 			blocker.KillBlocked(apps)
 		}
 	} else {
-		// Cenário 2: Nenhum bloco ativo — remover todas as camadas.
-		// O sistema volta ao estado "limpo" — sem bloqueios.
+		// No blocks remain active. Clear all enforcement layers.
 
 		if err := blocker.RemoveHosts(); err != nil {
-			return fmt.Errorf("erro ao remover bloqueio do /etc/hosts: %w", err)
+			return fmt.Errorf("could not remove /etc/hosts entries: %w", err)
 		}
 
 		if err := blocker.RemoveFirewall(); err != nil {
-			return fmt.Errorf("erro ao remover bloqueio do firewall: %w", err)
+			return fmt.Errorf("could not remove firewall rules: %w", err)
 		}
 
 		if err := blocker.RemoveBrowserPolicies(); err != nil {
-			return fmt.Errorf("erro ao remover políticas de navegador: %w", err)
+			return fmt.Errorf("could not remove browser policies: %w", err)
 		}
 	}
 
 	return nil
 }
 
-// ============================================================================
-// init() — Registra os comandos no Cobra
-// ============================================================================
+// Registering commands and flags
 
-// init() é chamada automaticamente pelo Go quando o pacote é importado.
-// Aqui registramos nossos comandos como filhos do rootCmd (comando raiz),
-// tornando-os disponíveis como subcomandos:
-//   open-turkey start ...
-//   open-turkey stop ...
-//   open-turkey unlock ...
-//   open-turkey status
-//
-// Também configuramos as flags do startCmd aqui, pois o Cobra exige que
-// as flags sejam registradas antes da execução do comando.
+// Go calls init automatically when it loads the package. Register the top-level
+// commands under rootCmd to make them available as "open-turkey start",
+// "open-turkey stop", "open-turkey unlock" and "open-turkey status". Cobra also
+// needs the start flags registered before execution.
 func init() {
-	// Registramos as flags do startCmd.
-	// Flags().BoolP e Flags().IntP criam flags com nome longo e curto.
-	// Neste caso, só usamos nome longo (sem atalho de uma letra).
-	startCmd.Flags().Bool("lock", false, "Travar o bloco (requer desafio para desativar)")
-	startCmd.Flags().Int("lock-chars", lock.DefaultLockChars, "Quantidade de caracteres do desafio de desbloqueio")
+	// Register the start flags. BoolP and IntP would also allow single-letter
+	// aliases. These flags use only long names.
+	startCmd.Flags().Bool("lock", false, "Lock the block (requires a typing challenge to unlock)")
+	startCmd.Flags().Int("lock-chars", lock.DefaultLockChars, "Number of characters in the unlock challenge")
 
-	// Adicionamos todos os comandos como filhos do comando raiz.
+	// Register the commands as children of the root command.
 	rootCmd.AddCommand(startCmd)
 	rootCmd.AddCommand(stopCmd)
 	rootCmd.AddCommand(unlockCmd)
