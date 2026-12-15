@@ -24,8 +24,9 @@
 //
 // # File layout
 //
-// Firefox shares /etc/firefox/policies/policies.json across policies. Preserve
-// other policies when updating the nested filter.
+// Firefox shares /etc/firefox/policies/policies.json across policies. Open
+// Turkey adds its patterns to the nested Block list, records them in
+// /var/lib/open-turkey/firefox-policy-state.json and later removes only those.
 //
 //	{ "policies": { "WebsiteFilter": { "Block": [...] } } }
 //
@@ -44,22 +45,25 @@
 package blocker
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
+	"syscall"
 )
 
-// Browser policy paths. Firefox uses a shared file. Each Chromium-based browser
-// has a managed directory where we can keep a separate file.
+// Chromium-based browser policy paths. Each browser has a managed directory
+// where we can keep a separate file. The shared Firefox file is declared with
+// the Firefox policy code below.
 const (
-	// firefoxPolicyPath is the system policy file that Firefox reads
-	// automatically on Linux.
-	firefoxPolicyPath = "/etc/firefox/policies/policies.json"
-
 	// chromiumPolicyPath is our file in the directory where Chromium reads every
 	// managed JSON policy.
 	chromiumPolicyPath = "/etc/chromium/policies/managed/open-turkey.json"
@@ -87,79 +91,87 @@ const (
 // wildcards like *://*.host/*. A bare example.com matches the root domain, all
 // its subdomains and all paths. See chromiumFilters and
 // https://www.chromium.org/administrators/url-blocklist-filter-format.
+//
+// Each browser is handled independently, so an invalid Firefox file does not
+// stop the Chromium-based policies. The errors are joined.
 func ApplyBrowserPolicies(domains []string) error {
 	// Step 1. Generate a separate set of patterns for each format.
 	patterns := firefoxPatterns(domains)
 	filters := chromiumFilters(domains)
 
+	var errs []error
+
 	// Step 2. Use Firefox's nested WebsiteFilter policy.
 	if err := applyFirefoxPolicy(patterns); err != nil {
-		return fmt.Errorf("could not apply the Firefox policy: %w", err)
+		errs = append(errs, fmt.Errorf("could not apply the Firefox policy: %w", err))
 	}
 
 	// Step 3. Write a dedicated Chromium file with URLBlocklist.
 	if err := applyChromiumPolicy(chromiumPolicyPath, filters); err != nil {
-		return fmt.Errorf("could not apply the Chromium policy: %w", err)
+		errs = append(errs, fmt.Errorf("could not apply the Chromium policy: %w", err))
 	}
 
 	// Step 4. Chrome uses the Chromium format in its own directory.
 	if err := applyChromiumPolicy(chromePolicyPath, filters); err != nil {
-		return fmt.Errorf("could not apply the Google Chrome policy: %w", err)
+		errs = append(errs, fmt.Errorf("could not apply the Google Chrome policy: %w", err))
 	}
 
 	// Step 5. Brave also uses Chromium's format in a separate directory.
 	if err := applyChromiumPolicy(bravePolicyPath, filters); err != nil {
-		return fmt.Errorf("could not apply the Brave policy: %w", err)
+		errs = append(errs, fmt.Errorf("could not apply the Brave policy: %w", err))
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // RemoveBrowserPolicies removes blocking policies from all browsers.
 //
-// Firefox may share policies.json with unrelated policies. Delete the file if
-// WebsiteFilter is its only policy. Otherwise remove just WebsiteFilter and save
-// the remaining policies.
+// Firefox may share policies.json with unrelated policies. Remove only the
+// entries Open Turkey recorded as its own (see syncFirefoxPolicy).
 //
 // Chromium, Chrome and Brave each use a separate open-turkey.json. Deleting that
-// file leaves other managed files untouched.
+// file leaves other managed files untouched. As with ApplyBrowserPolicies, each
+// browser is handled independently and the errors are joined.
 func RemoveBrowserPolicies() error {
+	var errs []error
+
 	// Step 1. Preserve unrelated Firefox policies during removal.
 	if err := removeFirefoxPolicy(); err != nil {
-		return fmt.Errorf("could not remove the Firefox policy: %w", err)
+		errs = append(errs, fmt.Errorf("could not remove the Firefox policy: %w", err))
 	}
 
 	// Step 2. Delete our Chromium file. A missing file already satisfies the
 	// request.
 	if err := removePolicyFile(chromiumPolicyPath); err != nil {
-		return fmt.Errorf("could not remove the Chromium policy: %w", err)
+		errs = append(errs, fmt.Errorf("could not remove the Chromium policy: %w", err))
 	}
 
 	// Step 3. Remove the Google Chrome policy.
 	if err := removePolicyFile(chromePolicyPath); err != nil {
-		return fmt.Errorf("could not remove the Google Chrome policy: %w", err)
+		errs = append(errs, fmt.Errorf("could not remove the Google Chrome policy: %w", err))
 	}
 
 	// Step 4. Remove the Brave policy.
 	if err := removePolicyFile(bravePolicyPath); err != nil {
-		return fmt.Errorf("could not remove the Brave policy: %w", err)
+		errs = append(errs, fmt.Errorf("could not remove the Brave policy: %w", err))
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // IsBrowserPoliciesApplied checks every browser whose policy directory exists.
-// Each applicable file must match the expected set. A single missing or changed
-// policy returns false so the daemon can repair manual edits.
+// With no domains, the Chromium-based files must hold an empty list and Firefox
+// must hold no Open Turkey entry, so app-only blocks do not trigger a rewrite on
+// every daemon pass.
+// Each Chromium-based file must match the expected set. Firefox's shared Block
+// list must contain every expected pattern, with no leftover Open Turkey entry
+// for a domain that is no longer blocked. A single missing or changed policy
+// returns false so the daemon can repair manual edits.
 func IsBrowserPoliciesApplied(domains []string) bool {
 	// Generate expected rules in both formats, just as ApplyBrowserPolicies
 	// does.
 	patterns := firefoxPatterns(domains)
 	filters := chromiumFilters(domains)
-
-	if len(patterns) == 0 || len(filters) == 0 {
-		return false
-	}
 
 	// Check Firefox only if the policy directory exists. A missing directory may
 	// mean the browser is absent.
@@ -313,145 +325,405 @@ func NormalizeDomain(input string) string {
 }
 
 // Firefox policy management
+//
+// Firefox reads one shared policies.json, so system administrators and other
+// tools may keep their own policies and WebsiteFilter entries in it. Open Turkey
+// edits WebsiteFilter.Block in place and records what it added in
+// firefoxStatePath. Only recorded entries count as Open Turkey's own.
+//
+//   - Applying adds each missing pattern and records it. A pattern already in
+//     Block belongs to whoever put it there, so Open Turkey neither duplicates nor
+//     records it.
+//   - Removing deletes one occurrence of each recorded entry. Copies added by
+//     others, Exceptions, other WebsiteFilter fields and other policies stay.
+//   - Open Turkey deletes Block, WebsiteFilter, policies or the file only if it
+//     created that container and nothing else remains in it.
+//   - An invalid or unreadable policies.json is reported and left untouched.
+//
+// Limits. An entry Open Turkey added is indistinguishable from the same string
+// added later by someone else, unless they add a second copy. Entries written
+// before Open Turkey kept a record, by older versions, are never removed
+// automatically. Rewriting the file normalizes formatting and key order and
+// drops duplicate JSON keys. A change made by another program between the read
+// and the write can be lost.
 
-// applyFirefoxPolicy creates or updates Firefox's nested policies.json.
-//
-//	{
-//	  "policies": {
-//	    "WebsiteFilter": {
-//	      "Block": ["*://*.facebook.com/*", "*://facebook.com/*"]
-//	    }
-//	  }
-//	}
-//
-// Read the existing JSON when available, replace Block with the deduplicated
-// patterns and preserve other policies. Otherwise start with a new document.
+// Firefox paths are variables so tests can point them at temporary files.
+var (
+	// firefoxPolicyPath is the system policy file that Firefox reads
+	// automatically on Linux.
+	firefoxPolicyPath = "/etc/firefox/policies/policies.json"
+
+	// firefoxStatePath records which Firefox entries Open Turkey added. It lives
+	// next to the database so it survives restarts.
+	firefoxStatePath = "/var/lib/open-turkey/firefox-policy-state.json"
+)
+
+// Levels of the Firefox policy document, from the Block list out to the file.
+// Creating a level creates every level inside it.
+const (
+	levelNone = iota
+	levelBlock
+	levelWebsiteFilter
+	levelPolicies
+	levelFile
+)
+
+// firefoxState is the ownership record stored in firefoxStatePath.
+type firefoxState struct {
+	// Owned lists the Block entries Open Turkey added. Each accounts for one
+	// occurrence in the file.
+	Owned []string `json:"owned"`
+
+	// Created is the outermost level Open Turkey created, or levelNone.
+	Created int `json:"created"`
+}
+
+// firefoxDoc is a decoded policies.json with direct references to the nested
+// objects that hold WebsiteFilter.Block. A nil field means that level is absent.
+type firefoxDoc struct {
+	root     map[string]interface{}
+	policies map[string]interface{}
+	filter   map[string]interface{}
+}
+
+// block returns WebsiteFilter.Block and whether the key exists.
+// readFirefoxPolicy has already checked that it is a list.
+func (d *firefoxDoc) block() ([]interface{}, bool) {
+	v, ok := d.filter["Block"]
+	list, _ := v.([]interface{})
+	return list, ok
+}
+
+// applyFirefoxPolicy makes Block contain every pattern and removes entries Open
+// Turkey added for domains that are no longer blocked.
 func applyFirefoxPolicy(patterns []string) error {
-	// Step 1. MkdirAll creates any missing parent directories and leaves
-	// existing ones in place. Mode 0755 lets all users read and traverse them.
-	dir := filepath.Dir(firefoxPolicyPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("could not create directory %s: %w", dir, err)
-	}
-
-	// Step 2. Read an existing file so we can preserve unrelated policies.
-	rootPolicy := make(map[string]interface{})
-
-	existingContent, err := os.ReadFile(firefoxPolicyPath)
-	if err == nil && len(existingContent) > 0 {
-		// Unmarshal decodes the existing JSON into a map of keys and values.
-		if err := json.Unmarshal(existingContent, &rootPolicy); err != nil {
-			// Malformed JSON cannot be merged. Start over with an empty map so
-			// we can still write the blocking policy.
-			rootPolicy = make(map[string]interface{})
-		}
-	}
-
-	// Step 3. Look up the policies object. Create it if missing.
-	policies, ok := rootPolicy["policies"].(map[string]interface{})
-	if !ok {
-		// The value is missing or has the wrong type. Create a new map.
-		policies = make(map[string]interface{})
-	}
-
-	// Step 4. Look up WebsiteFilter inside policies.
-	websiteFilter, ok := policies["WebsiteFilter"].(map[string]interface{})
-	if !ok {
-		websiteFilter = make(map[string]interface{})
-	}
-
-	// Step 5. Replace Block with the exact current list. Merging would keep
-	// removed domains blocked after users delete them.
-	finalBlocks := make([]string, 0, len(patterns))
-	for _, p := range patterns {
-		finalBlocks = append(finalBlocks, p)
-	}
-
-	// Step 6. Reassemble the JSON document and save it.
-	websiteFilter["Block"] = finalBlocks
-	policies["WebsiteFilter"] = websiteFilter
-	rootPolicy["policies"] = policies
-
-	return writeJSON(firefoxPolicyPath, rootPolicy)
+	return syncFirefoxPolicy(patterns)
 }
 
-// removeFirefoxPolicy removes WebsiteFilter. If it is the only policy, delete
-// policies.json. Otherwise save the remaining policies so unrelated settings
-// configured by a system administrator survive.
+// removeFirefoxPolicy removes every entry Open Turkey added and any empty
+// container it created. Without a record it leaves the file untouched.
 func removeFirefoxPolicy() error {
-	// Step 1. Read the existing file. There is nothing to remove if it is
-	// missing.
-	content, err := os.ReadFile(firefoxPolicyPath)
-	if err != nil {
-		// Ignore a missing file and report other errors, such as permission
-		// failures.
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("could not read %s: %w", firefoxPolicyPath, err)
-	}
-
-	// Step 2. Decode the existing JSON.
-	var rootPolicy map[string]interface{}
-	if err := json.Unmarshal(content, &rootPolicy); err != nil {
-		// Delete malformed JSON because its policies cannot be decoded.
-		return os.Remove(firefoxPolicyPath)
-	}
-
-	// Step 3. Check for the policies object.
-	policies, ok := rootPolicy["policies"].(map[string]interface{})
-	if !ok {
-		// Without policies there are no managed rules to remove.
-		return nil
-	}
-
-	// Step 4. Remove WebsiteFilter.
-	delete(policies, "WebsiteFilter")
-
-	// Step 5. Decide whether to delete the file or write the remaining policies
-	// back.
-	if len(policies) == 0 {
-		// No policies remain. Delete the file.
-		if err := os.Remove(firefoxPolicyPath); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("could not remove %s: %w", firefoxPolicyPath, err)
-		}
-		return nil
-	}
-
-	// Save other policies without WebsiteFilter.
-	rootPolicy["policies"] = policies
-	return writeJSON(firefoxPolicyPath, rootPolicy)
+	return syncFirefoxPolicy(nil)
 }
 
-// checkFirefoxPolicy checks WebsiteFilter.Block against the exact expected set.
-// ApplyBrowserPolicies replaces the entire array, so both missing and unexpected
-// patterns should trigger a refresh by the daemon.
+// syncFirefoxPolicy updates policies.json and the ownership record so Block
+// contains the given patterns and no other Open Turkey entries.
+func syncFirefoxPolicy(patterns []string) error {
+	unlock, err := lockFirefoxState()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	state, err := readFirefoxState()
+	if err != nil {
+		return err
+	}
+
+	// Without a record and with nothing to add, nothing in the file is ours.
+	// The daemon runs this every five seconds when no block is active.
+	if len(state.Owned) == 0 && state.Created == levelNone && len(patterns) == 0 {
+		return nil
+	}
+
+	doc, err := readFirefoxPolicy()
+	if err != nil {
+		return err
+	}
+	before, err := encodeJSON(doc.root)
+	if err != nil {
+		return err
+	}
+
+	// Step 1. Drop one occurrence of each recorded entry no longer wanted.
+	desired := stringSet(patterns)
+	block, _ := doc.block()
+	var owned []string
+	for _, o := range state.Owned {
+		if desired[o] {
+			owned = append(owned, o)
+		} else {
+			block = removeOne(block, o)
+		}
+	}
+
+	// Step 2. Add missing patterns. A pattern already present stays with
+	// whoever added it. A recorded entry removed by hand is added back.
+	present := stringSet(extractStrings(block))
+	for _, p := range patterns {
+		if present[p] {
+			continue
+		}
+		block = append(block, p)
+		present[p] = true
+		if !slices.Contains(owned, p) {
+			owned = append(owned, p)
+		}
+	}
+	sort.Strings(owned)
+
+	// Step 3. Store the list, then drop the empty containers Open Turkey
+	// created.
+	claimed := max(state.Created, doc.setBlock(block))
+	next := firefoxState{Owned: owned, Created: doc.prune(claimed)}
+
+	after, err := encodeJSON(doc.root)
+	if err != nil {
+		return err
+	}
+	fileChanged := !bytes.Equal(before, after)
+	if !fileChanged && reflect.DeepEqual(state, next) {
+		return nil
+	}
+
+	// Step 4. Before changing the file, record the union of old and new
+	// entries, so a failure can only leave a claim on an entry that is absent
+	// from the file. Then write the file and the final record.
+	if fileChanged {
+		interim := firefoxState{Owned: union(state.Owned, owned), Created: claimed}
+		if err := writeFirefoxState(interim); err != nil {
+			return err
+		}
+		if doc.root == nil {
+			err = removePolicyFile(firefoxPolicyPath)
+		} else {
+			err = writeFileAtomic(firefoxPolicyPath, after)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return writeFirefoxState(next)
+}
+
+// checkFirefoxPolicy reports whether Block contains every expected pattern and
+// the record holds no entry for a domain that is no longer blocked. Entries from
+// other sources do not matter.
 func checkFirefoxPolicy(expectedPatterns []string) bool {
-	// Read and decode the policy file.
-	content, err := os.ReadFile(firefoxPolicyPath)
+	state, err := readFirefoxState()
+	if err != nil {
+		return false
+	}
+	doc, err := readFirefoxPolicy()
 	if err != nil {
 		return false
 	}
 
-	var rootPolicy map[string]interface{}
-	if err := json.Unmarshal(content, &rootPolicy); err != nil {
-		return false
+	expected := stringSet(expectedPatterns)
+	for _, o := range state.Owned {
+		if !expected[o] {
+			return false
+		}
 	}
 
-	// Follow policies → WebsiteFilter → Block.
-	policies, ok := rootPolicy["policies"].(map[string]interface{})
+	block, _ := doc.block()
+	present := stringSet(extractStrings(block))
+	for _, p := range expectedPatterns {
+		if !present[p] {
+			return false
+		}
+	}
+	return true
+}
+
+// readFirefoxPolicy decodes policies.json. A missing file yields an empty
+// document. Read errors, invalid JSON and unexpected types are errors, so
+// callers never overwrite content they could not understand.
+func readFirefoxPolicy() (*firefoxDoc, error) {
+	content, err := os.ReadFile(firefoxPolicyPath)
+	if os.IsNotExist(err) {
+		return &firefoxDoc{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("could not read %s: %w", firefoxPolicyPath, err)
+	}
+
+	doc := &firefoxDoc{root: map[string]interface{}{}}
+	if len(bytes.TrimSpace(content)) == 0 {
+		return doc, nil
+	}
+
+	// UseNumber keeps numbers in other policies exactly as written.
+	dec := json.NewDecoder(bytes.NewReader(content))
+	dec.UseNumber()
+	var value interface{}
+	if err := dec.Decode(&value); err != nil {
+		return nil, fmt.Errorf("%s is not valid JSON, leaving it untouched: %w", firefoxPolicyPath, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%s has data after the JSON object, leaving it untouched", firefoxPolicyPath)
+	}
+
+	root, ok := value.(map[string]interface{})
 	if !ok {
-		return false
+		return nil, fmt.Errorf("%s does not contain a JSON object, leaving it untouched", firefoxPolicyPath)
 	}
+	doc.root = root
 
-	websiteFilter, ok := policies["WebsiteFilter"].(map[string]interface{})
+	if doc.policies, err = jsonObject(root, "policies"); err != nil {
+		return nil, err
+	}
+	if doc.filter, err = jsonObject(doc.policies, "WebsiteFilter"); err != nil {
+		return nil, err
+	}
+	if v, ok := doc.filter["Block"]; ok {
+		if _, ok := v.([]interface{}); !ok {
+			return nil, fmt.Errorf("WebsiteFilter.Block in %s is not a list, leaving the file untouched", firefoxPolicyPath)
+		}
+	}
+	return doc, nil
+}
+
+// jsonObject returns parent[key] when it is a JSON object and nil when the key
+// is absent.
+func jsonObject(parent map[string]interface{}, key string) (map[string]interface{}, error) {
+	v, ok := parent[key]
 	if !ok {
-		return false
+		return nil, nil
+	}
+	obj, ok := v.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("%q in %s is not a JSON object, leaving the file untouched", key, firefoxPolicyPath)
+	}
+	return obj, nil
+}
+
+// setBlock stores block in the document and returns the outermost level it had
+// to create. An empty list never creates anything.
+func (d *firefoxDoc) setBlock(block []interface{}) int {
+	if block == nil {
+		block = []interface{}{}
+	}
+	if _, ok := d.block(); ok {
+		d.filter["Block"] = block
+		return levelNone
+	}
+	if len(block) == 0 {
+		return levelNone
 	}
 
-	currentBlocks := extractStrings(websiteFilter["Block"])
+	created := levelBlock
+	if d.root == nil {
+		d.root = map[string]interface{}{}
+		created = levelFile
+	}
+	if d.policies == nil {
+		d.policies = map[string]interface{}{}
+		d.root["policies"] = d.policies
+		created = max(created, levelPolicies)
+	}
+	if d.filter == nil {
+		d.filter = map[string]interface{}{}
+		d.policies["WebsiteFilter"] = d.filter
+		created = max(created, levelWebsiteFilter)
+	}
+	d.filter["Block"] = block
+	return created
+}
 
-	return sameSet(currentBlocks, expectedPatterns)
+// prune deletes the empty containers Open Turkey created, from Block outward.
+// A nil root means the file should be deleted. It returns the level Open Turkey
+// still owns, which is levelNone once the outermost claimed container is gone.
+func (d *firefoxDoc) prune(created int) int {
+	if block, ok := d.block(); ok && created >= levelBlock && len(block) == 0 {
+		delete(d.filter, "Block")
+	}
+	if d.filter != nil && created >= levelWebsiteFilter && len(d.filter) == 0 {
+		delete(d.policies, "WebsiteFilter")
+		d.filter = nil
+	}
+	if d.policies != nil && created >= levelPolicies && len(d.policies) == 0 {
+		delete(d.root, "policies")
+		d.policies = nil
+	}
+	if d.root != nil && created >= levelFile && len(d.root) == 0 {
+		d.root = nil
+	}
+
+	var exists bool
+	switch created {
+	case levelBlock:
+		_, exists = d.block()
+	case levelWebsiteFilter:
+		exists = d.filter != nil
+	case levelPolicies:
+		exists = d.policies != nil
+	case levelFile:
+		exists = d.root != nil
+	}
+	if !exists {
+		return levelNone
+	}
+	return created
+}
+
+// readFirefoxState loads the ownership record. A missing record is empty.
+func readFirefoxState() (firefoxState, error) {
+	var state firefoxState
+	content, err := os.ReadFile(firefoxStatePath)
+	if os.IsNotExist(err) {
+		return state, nil
+	}
+	if err != nil {
+		return state, fmt.Errorf("could not read %s: %w", firefoxStatePath, err)
+	}
+	if err := json.Unmarshal(content, &state); err != nil {
+		return state, fmt.Errorf("%s is not valid JSON: %w", firefoxStatePath, err)
+	}
+	sort.Strings(state.Owned)
+	return state, nil
+}
+
+// writeFirefoxState saves the ownership record, or deletes it when it holds
+// nothing.
+func writeFirefoxState(state firefoxState) error {
+	if len(state.Owned) == 0 && state.Created == levelNone {
+		return removePolicyFile(firefoxStatePath)
+	}
+	return writeJSON(firefoxStatePath, state)
+}
+
+// lockFirefoxState serializes updates between the CLI and the daemon, which
+// both run as root. Closing the file releases the lock.
+func lockFirefoxState() (func(), error) {
+	dir := filepath.Dir(firefoxStatePath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, fmt.Errorf("could not create directory %s: %w", dir, err)
+	}
+	f, err := os.OpenFile(firefoxStatePath+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("could not open the Firefox policy lock: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("could not lock the Firefox policy: %w", err)
+	}
+	return func() { f.Close() }, nil
+}
+
+// removeOne returns list without the first occurrence of s, leaving list
+// itself unchanged.
+func removeOne(list []interface{}, s string) []interface{} {
+	if i := slices.Index(list, interface{}(s)); i >= 0 {
+		return slices.Concat(list[:i], list[i+1:])
+	}
+	return list
+}
+
+// union returns the sorted distinct strings from both lists.
+func union(a, b []string) []string {
+	result := slices.Concat(a, b)
+	slices.Sort(result)
+	return slices.Compact(result)
+}
+
+// stringSet returns the members of list as a set.
+func stringSet(list []string) map[string]bool {
+	set := make(map[string]bool, len(list))
+	for _, s := range list {
+		set[s] = true
+	}
+	return set
 }
 
 // Chromium, Chrome and Brave policy management
@@ -465,16 +737,12 @@ func checkFirefoxPolicy(expectedPatterns []string) bool {
 //
 // Because open-turkey.json is a dedicated file, we can replace it without
 // merging other policies.
+//
+// writeJSON creates missing policy directories even if the browser is absent,
+// so the policy is already in place if the user installs it later.
 func applyChromiumPolicy(filePath string, patterns []string) error {
-	// Step 1. Create missing policy directories even if the browser is absent.
-	// The policy will already be in place if the user installs it later.
-	dir := filepath.Dir(filePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("could not create directory %s: %w", dir, err)
-	}
-
-	// Step 2. Build the policy object. Chromium automatically reads URLBlocklist
-	// from JSON files in its managed directory.
+	// Chromium automatically reads URLBlocklist from JSON files in its managed
+	// directory.
 	policy := map[string]interface{}{
 		"URLBlocklist": patterns,
 	}
@@ -502,8 +770,7 @@ func checkChromiumPolicy(filePath string, expectedPatterns []string) bool {
 
 // Shared policy helpers
 
-// removePolicyFile deletes a dedicated Chromium, Chrome or Brave policy file.
-// Repeated removal is safe because a missing file counts as success.
+// removePolicyFile deletes a policy or record file. Repeated removal is safe because a missing file counts as success.
 func removePolicyFile(filePath string) error {
 	err := os.Remove(filePath)
 	if err != nil && !os.IsNotExist(err) {
@@ -512,29 +779,84 @@ func removePolicyFile(filePath string) error {
 	return nil
 }
 
-// writeJSON serializes a Go map as formatted JSON and writes it to disk.
-// Two-space indentation is a common configuration convention that helps system
-// administrators inspect and debug the file.
-//
-// Mode 0644 gives root read and write access (4+2), and the group and everyone
-// else read access (4). Browsers run as ordinary users and need to read these
-// policies. Only the owner should modify them.
+// writeJSON writes data as formatted JSON with writeFileAtomic.
 func writeJSON(filePath string, data interface{}) error {
-	// MarshalIndent uses an empty prefix for each line and two spaces per
-	// indentation level.
-	jsonBytes, err := json.MarshalIndent(data, "", "  ")
+	jsonBytes, err := encodeJSON(data)
 	if err != nil {
-		return fmt.Errorf("could not encode JSON: %w", err)
+		return err
+	}
+	return writeFileAtomic(filePath, jsonBytes)
+}
+
+// writeFileAtomic replaces filePath through a temporary file and a rename, so a
+// browser or a crash never sees a half-written file. Missing parent directories
+// are created with mode 0755, which lets all users read and traverse them.
+//
+// Identical content is not rewritten. A symbolic link is followed and its target
+// replaced. An existing file keeps its mode, owner and group, but not ACLs or
+// extended attributes. New files get mode 0644, which gives root read and write
+// access and everyone else read access. Browsers run as ordinary users and need
+// to read these policies. Only the owner should modify them.
+func writeFileAtomic(filePath string, data []byte) error {
+	if target, err := filepath.EvalSymlinks(filePath); err == nil {
+		filePath = target
+	}
+	if current, err := os.ReadFile(filePath); err == nil && bytes.Equal(current, data) {
+		return nil
+	}
+	dir := filepath.Dir(filePath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("could not create directory %s: %w", dir, err)
+	}
+	mode := os.FileMode(0644)
+	uid, gid := -1, -1
+	if info, err := os.Stat(filePath); err == nil {
+		mode = info.Mode().Perm()
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			uid, gid = int(st.Uid), int(st.Gid)
+		}
 	}
 
-	// Follow the Unix text file convention of ending the file with a newline.
-	jsonBytes = append(jsonBytes, '\n')
-
-	if err := os.WriteFile(filePath, jsonBytes, 0644); err != nil {
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(filePath)+".tmp-*")
+	if err != nil {
 		return fmt.Errorf("could not write %s: %w", filePath, err)
 	}
+	defer os.Remove(tmp.Name())
 
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Chmod(mode)
+	}
+	if err == nil && uid >= 0 && (uid != os.Getuid() || gid != os.Getgid()) {
+		err = tmp.Chown(uid, gid)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), filePath)
+	}
+	if err != nil {
+		return fmt.Errorf("could not write %s: %w", filePath, err)
+	}
 	return nil
+}
+
+// encodeJSON formats data with two-space indentation and a trailing newline,
+// following the Unix text file convention. HTML characters stay unescaped so
+// values from other policies keep their original text.
+func encodeJSON(data interface{}) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(data); err != nil {
+		return nil, fmt.Errorf("could not encode JSON: %w", err)
+	}
+	return buf.Bytes(), nil
 }
 
 // extractStrings converts a decoded JSON array into a Go string slice. When
