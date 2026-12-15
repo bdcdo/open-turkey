@@ -42,15 +42,20 @@ type Block struct {
 
 // BlockDetail holds all the information about one block, including the full
 // lists of blocked sites and apps.
+//
+// ActivationID is the id of the block's row in active_blocks, or zero for an
+// inactive block. A command that checks an activation and later ends it passes
+// this ID to DeactivateActivation, so it cannot end a newer activation.
 type BlockDetail struct {
-	ID        int
-	Name      string
-	Sites     []string
-	Apps      []string
-	Active    bool
-	Locked    bool
-	LockChars int
-	CreatedAt string
+	ID           int
+	Name         string
+	Sites        []string
+	Apps         []string
+	Active       bool
+	ActivationID int
+	Locked       bool
+	LockChars    int
+	CreatedAt    string
 }
 
 // ActiveBlockDetail tells the daemon what to enforce for one active block.
@@ -73,7 +78,9 @@ type ActiveBlockDetail struct {
 // The active_blocks table records current activations. The locked flag restricts
 // deactivation. The lock_chars field sets the number of random characters to
 // type before unlocking, giving users time to reconsider. A unique block_id
-// prevents duplicate activations.
+// prevents duplicate activations. Rows are inserted and deleted but never
+// updated, and AUTOINCREMENT never reuses an id, so an id names exactly one
+// activation and its lock.
 const migrations = `
 CREATE TABLE IF NOT EXISTS blocks (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -178,177 +185,211 @@ func (d *DB) CreateBlock(name string) error {
 
 // editableBlockID checks the lock in the same SQLite transaction as the edit.
 // A concurrent activation cannot slip between the check and a successful write.
-func editableBlockID(tx *sql.Tx, name string) (int, error) {
-	var id int
+// It also reports whether the block is active, so the caller knows whether the
+// edit changes what is enforced.
+func editableBlockID(tx *sql.Tx, name string) (id int, active bool, err error) {
 	var locked bool
-	err := tx.QueryRow(`
-		SELECT b.id, COALESCE(ab.locked, 0)
+	err = tx.QueryRow(`
+		SELECT b.id, ab.id IS NOT NULL, COALESCE(ab.locked, 0)
 		FROM blocks b LEFT JOIN active_blocks ab ON ab.block_id = b.id
 		WHERE b.name = ?
-	`, name).Scan(&id, &locked)
+	`, name).Scan(&id, &active, &locked)
 	if err == sql.ErrNoRows {
-		return 0, fmt.Errorf("block '%s' was not found", name)
+		return 0, false, fmt.Errorf("block '%s' was not found", name)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("could not check lock for block '%s': %w", name, err)
+		return 0, false, fmt.Errorf("could not check lock for block '%s': %w", name, err)
 	}
 	if locked {
-		return 0, fmt.Errorf("block '%s' is locked. Run 'open-turkey unlock <block>' before editing it", name)
+		return 0, false, fmt.Errorf("block '%s' is locked. Run 'open-turkey unlock <block>' before editing it", name)
 	}
-	return id, nil
+	return id, active, nil
 }
 
 // AddSites adds domains to an existing block in a single transaction. If the
 // third insert fails, for example, the first two roll back as well. This keeps
 // the list consistent.
-func (d *DB) AddSites(blockName string, domains []string) error {
+//
+// AddSites, AddApps, RemoveSites and RemoveApps report whether the block was
+// active when the edit was saved, so the caller knows to refresh enforcement.
+func (d *DB) AddSites(blockName string, domains []string) (active bool, err error) {
 	// Start the transaction.
 	tx, err := d.conn.Begin()
 	if err != nil {
-		return fmt.Errorf("could not start transaction: %w", err)
+		return false, fmt.Errorf("could not start transaction: %w", err)
 	}
 	// A deferred rollback is safe after a successful commit because it has no
 	// further effect.
 	defer tx.Rollback()
 
-	blockID, err := editableBlockID(tx, blockName)
+	blockID, active, err := editableBlockID(tx, blockName)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// Prepare the statement once and reuse it for each domain to avoid preparing
 	// a separate INSERT for every row.
 	stmt, err := tx.Prepare("INSERT INTO sites (block_id, domain) VALUES (?, ?)")
 	if err != nil {
-		return fmt.Errorf("could not prepare site insertion: %w", err)
+		return false, fmt.Errorf("could not prepare site insertion: %w", err)
 	}
 	defer stmt.Close()
 
 	for _, domain := range domains {
 		if _, err := stmt.Exec(blockID, domain); err != nil {
-			return fmt.Errorf("could not add domain '%s' to block '%s': %w", domain, blockName, err)
+			return false, fmt.Errorf("could not add domain '%s' to block '%s': %w", domain, blockName, err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("could not save sites for block '%s': %w", blockName, err)
+		return false, fmt.Errorf("could not save sites for block '%s': %w", blockName, err)
 	}
 
-	return nil
+	return active, nil
 }
 
 // AddApps adds process names to an existing block. Like AddSites, it uses a
 // transaction to keep the batch atomic.
-func (d *DB) AddApps(blockName string, processNames []string) error {
+func (d *DB) AddApps(blockName string, processNames []string) (active bool, err error) {
 	tx, err := d.conn.Begin()
 	if err != nil {
-		return fmt.Errorf("could not start transaction: %w", err)
+		return false, fmt.Errorf("could not start transaction: %w", err)
 	}
 	defer tx.Rollback()
 
-	blockID, err := editableBlockID(tx, blockName)
+	blockID, active, err := editableBlockID(tx, blockName)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	stmt, err := tx.Prepare("INSERT INTO apps (block_id, process_name) VALUES (?, ?)")
 	if err != nil {
-		return fmt.Errorf("could not prepare app insertion: %w", err)
+		return false, fmt.Errorf("could not prepare app insertion: %w", err)
 	}
 	defer stmt.Close()
 
 	for _, name := range processNames {
 		if _, err := stmt.Exec(blockID, name); err != nil {
-			return fmt.Errorf("could not add process '%s' to block '%s': %w", name, blockName, err)
+			return false, fmt.Errorf("could not add process '%s' to block '%s': %w", name, blockName, err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("could not save apps for block '%s': %w", blockName, err)
+		return false, fmt.Errorf("could not save apps for block '%s': %w", blockName, err)
 	}
 
-	return nil
+	return active, nil
 }
 
 // RemoveSites removes domains from an existing block. If a requested domain is
-// missing, the operation returns an error and rolls back the batch.
-func (d *DB) RemoveSites(blockName string, domains []string) error {
+// missing, the operation returns an error and rolls back the batch. An active
+// block left with no sites or apps is deactivated in the same transaction.
+func (d *DB) RemoveSites(blockName string, domains []string) (active bool, err error) {
 	tx, err := d.conn.Begin()
 	if err != nil {
-		return fmt.Errorf("could not start transaction: %w", err)
+		return false, fmt.Errorf("could not start transaction: %w", err)
 	}
 	defer tx.Rollback()
 
-	blockID, err := editableBlockID(tx, blockName)
+	blockID, active, err := editableBlockID(tx, blockName)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	stmt, err := tx.Prepare("DELETE FROM sites WHERE block_id = ? AND domain = ?")
 	if err != nil {
-		return fmt.Errorf("could not prepare site removal: %w", err)
+		return false, fmt.Errorf("could not prepare site removal: %w", err)
 	}
 	defer stmt.Close()
 
 	for _, domain := range domains {
 		result, err := stmt.Exec(blockID, domain)
 		if err != nil {
-			return fmt.Errorf("could not remove domain '%s' from block '%s': %w", domain, blockName, err)
+			return false, fmt.Errorf("could not remove domain '%s' from block '%s': %w", domain, blockName, err)
 		}
 		rowsAffected, err := result.RowsAffected()
 		if err != nil {
-			return fmt.Errorf("could not verify removal of domain '%s': %w", domain, err)
+			return false, fmt.Errorf("could not verify removal of domain '%s': %w", domain, err)
 		}
 		if rowsAffected == 0 {
-			return fmt.Errorf("domain '%s' was not found in block '%s'", domain, blockName)
+			return false, fmt.Errorf("domain '%s' was not found in block '%s'", domain, blockName)
+		}
+	}
+
+	if active {
+		if err := deactivateIfEmpty(tx, blockID); err != nil {
+			return false, err
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("could not save site removals for block '%s': %w", blockName, err)
+		return false, fmt.Errorf("could not save site removals for block '%s': %w", blockName, err)
 	}
 
-	return nil
+	return active, nil
 }
 
 // RemoveApps removes process names from an existing block. If a requested
 // process is missing, the operation returns an error and rolls back the batch.
-func (d *DB) RemoveApps(blockName string, processNames []string) error {
+// Like RemoveSites, it deactivates an active block left with no sites or apps.
+func (d *DB) RemoveApps(blockName string, processNames []string) (active bool, err error) {
 	tx, err := d.conn.Begin()
 	if err != nil {
-		return fmt.Errorf("could not start transaction: %w", err)
+		return false, fmt.Errorf("could not start transaction: %w", err)
 	}
 	defer tx.Rollback()
 
-	blockID, err := editableBlockID(tx, blockName)
+	blockID, active, err := editableBlockID(tx, blockName)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	stmt, err := tx.Prepare("DELETE FROM apps WHERE block_id = ? AND process_name = ?")
 	if err != nil {
-		return fmt.Errorf("could not prepare app removal: %w", err)
+		return false, fmt.Errorf("could not prepare app removal: %w", err)
 	}
 	defer stmt.Close()
 
 	for _, name := range processNames {
 		result, err := stmt.Exec(blockID, name)
 		if err != nil {
-			return fmt.Errorf("could not remove process '%s' from block '%s': %w", name, blockName, err)
+			return false, fmt.Errorf("could not remove process '%s' from block '%s': %w", name, blockName, err)
 		}
 		rowsAffected, err := result.RowsAffected()
 		if err != nil {
-			return fmt.Errorf("could not verify removal of process '%s': %w", name, err)
+			return false, fmt.Errorf("could not verify removal of process '%s': %w", name, err)
 		}
 		if rowsAffected == 0 {
-			return fmt.Errorf("process '%s' was not found in block '%s'", name, blockName)
+			return false, fmt.Errorf("process '%s' was not found in block '%s'", name, blockName)
+		}
+	}
+
+	if active {
+		if err := deactivateIfEmpty(tx, blockID); err != nil {
+			return false, err
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("could not save app removals for block '%s': %w", blockName, err)
+		return false, fmt.Errorf("could not save app removals for block '%s': %w", blockName, err)
 	}
 
+	return active, nil
+}
+
+// deactivateIfEmpty deactivates a block left with no sites or apps. The edit
+// that removed the last rule calls it in its own transaction, after
+// editableBlockID found the block active and unlocked, so the row it deletes is
+// the activation that was checked, never a later one.
+func deactivateIfEmpty(tx *sql.Tx, blockID int) error {
+	_, err := tx.Exec(`
+		DELETE FROM active_blocks WHERE block_id = ?
+		AND NOT EXISTS (SELECT 1 FROM sites WHERE block_id = ?)
+		AND NOT EXISTS (SELECT 1 FROM apps WHERE block_id = ?)
+	`, blockID, blockID, blockID)
+	if err != nil {
+		return fmt.Errorf("could not deactivate the empty block: %w", err)
+	}
 	return nil
 }
 
@@ -407,6 +448,7 @@ func (d *DB) GetBlock(name string) (*BlockDetail, error) {
 			b.name,
 			b.created_at,
 			CASE WHEN ab.id IS NOT NULL THEN 1 ELSE 0 END AS active,
+			COALESCE(ab.id, 0) AS activation_id,
 			COALESCE(ab.locked, 0) AS locked,
 			COALESCE(ab.lock_chars, 0) AS lock_chars
 		FROM blocks b
@@ -417,6 +459,7 @@ func (d *DB) GetBlock(name string) (*BlockDetail, error) {
 		&detail.Name,
 		&detail.CreatedAt,
 		&detail.Active,
+		&detail.ActivationID,
 		&detail.Locked,
 		&detail.LockChars,
 	)
@@ -482,6 +525,10 @@ func (d *DB) RemoveBlock(name string) error {
 // longer challenge makes deactivation more deliberate. For a locked block it
 // must be within the limits of the lock package, so an invalid length never
 // reaches the database.
+//
+// Activating an empty block would have no effect. The INSERT itself checks
+// that the block has sites or apps, so a concurrent removal of the last rule
+// cannot leave an empty block active.
 func (d *DB) ActivateBlock(name string, locked bool, lockChars int) error {
 	if locked {
 		if err := lock.ValidateLength(lockChars); err != nil {
@@ -489,15 +536,12 @@ func (d *DB) ActivateBlock(name string, locked bool, lockChars int) error {
 		}
 	}
 
-	blockID, err := d.getBlockID(name)
-	if err != nil {
-		return err
-	}
-
-	_, err = d.conn.Exec(
-		"INSERT INTO active_blocks (block_id, locked, lock_chars) VALUES (?, ?, ?)",
-		blockID, locked, lockChars,
-	)
+	result, err := d.conn.Exec(`
+		INSERT INTO active_blocks (block_id, locked, lock_chars)
+		SELECT id, ?, ? FROM blocks WHERE name = ?
+		AND (EXISTS (SELECT 1 FROM sites WHERE block_id = blocks.id)
+			OR EXISTS (SELECT 1 FROM apps WHERE block_id = blocks.id))
+	`, locked, lockChars, name)
 	if err != nil {
 		// The unique block_id constraint rejects a second activation.
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -506,18 +550,33 @@ func (d *DB) ActivateBlock(name string, locked bool, lockChars int) error {
 		return fmt.Errorf("could not activate block '%s': %w", name, err)
 	}
 
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("could not verify activation of block '%s': %w", name, err)
+	}
+	if rowsAffected == 0 {
+		// Nothing was inserted. Distinguish a missing block from an empty one.
+		if _, err := d.getBlockID(name); err != nil {
+			return err
+		}
+		return fmt.Errorf("block '%s' has no sites or apps. Use 'open-turkey block add-site' or 'open-turkey block add-app' first", name)
+	}
+
 	return nil
 }
 
-// DeactivateBlock removes a block from active_blocks and returns an error if it
-// was already inactive.
-func (d *DB) DeactivateBlock(name string) error {
-	blockID, err := d.getBlockID(name)
-	if err != nil {
-		return err
-	}
+// Deactivation removes a row from active_blocks. Each way to deactivate puts
+// its condition in the DELETE itself, so a command never ends an activation it
+// did not check. Removing the last site or app deactivates the block inside
+// that edit's transaction (deactivateIfEmpty).
 
-	result, err := d.conn.Exec("DELETE FROM active_blocks WHERE block_id = ?", blockID)
+// StopBlock deactivates an unlocked block. The lock check is part of the
+// DELETE, so a block that a concurrent start locked stays active and locked.
+func (d *DB) StopBlock(name string) error {
+	result, err := d.conn.Exec(`
+		DELETE FROM active_blocks WHERE locked = 0
+		AND block_id = (SELECT id FROM blocks WHERE name = ?)
+	`, name)
 	if err != nil {
 		return fmt.Errorf("could not deactivate block '%s': %w", name, err)
 	}
@@ -527,7 +586,40 @@ func (d *DB) DeactivateBlock(name string) error {
 		return fmt.Errorf("could not verify deactivation of block '%s': %w", name, err)
 	}
 	if rowsAffected == 0 {
+		// Nothing was deactivated. Explain why.
+		detail, err := d.GetBlock(name)
+		if err != nil {
+			return err
+		}
+		if detail.Locked {
+			return fmt.Errorf("block '%s' is locked. Use 'open-turkey unlock' first", name)
+		}
 		return fmt.Errorf("block '%s' is inactive", name)
+	}
+
+	return nil
+}
+
+// DeactivateActivation ends the activation that the caller checked, given the
+// ActivationID that GetBlock returned. The unlock command uses it after the
+// typing challenge. If the block was stopped or started again in the meantime,
+// that row no longer exists, nothing is deactivated and the newer activation,
+// with its own lock, stays in effect.
+func (d *DB) DeactivateActivation(name string, activationID int) error {
+	result, err := d.conn.Exec(`
+		DELETE FROM active_blocks WHERE id = ?
+		AND block_id = (SELECT id FROM blocks WHERE name = ?)
+	`, activationID, name)
+	if err != nil {
+		return fmt.Errorf("could not deactivate block '%s': %w", name, err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("could not verify deactivation of block '%s': %w", name, err)
+	}
+	if rowsAffected == 0 {
+		return fmt.Errorf("block '%s' was stopped or started again after it was checked, so it was not deactivated. Run 'open-turkey status' to see its current state", name)
 	}
 
 	return nil
@@ -545,25 +637,6 @@ func (d *DB) IsBlockActive(name string) (bool, error) {
 		return false, fmt.Errorf("could not check whether block '%s' is active: %w", name, err)
 	}
 	return count > 0, nil
-}
-
-// IsBlockLocked reports whether an active block is locked. It returns false for
-// an inactive block.
-func (d *DB) IsBlockLocked(name string) (bool, error) {
-	var locked bool
-	err := d.conn.QueryRow(`
-		SELECT COALESCE(ab.locked, 0) FROM active_blocks ab
-		JOIN blocks b ON b.id = ab.block_id
-		WHERE b.name = ?
-	`, name).Scan(&locked)
-	if err == sql.ErrNoRows {
-		// An inactive block has no lock.
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("could not check whether block '%s' is locked: %w", name, err)
-	}
-	return locked, nil
 }
 
 // Active block queries for the daemon
@@ -714,7 +787,7 @@ func (d *DB) UpdateSiteDomain(id int, domain string) error {
 	`, id).Scan(&name); err != nil {
 		return fmt.Errorf("could not find the block for site %d: %w", id, err)
 	}
-	if _, err := editableBlockID(tx, name); err != nil {
+	if _, _, err := editableBlockID(tx, name); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("UPDATE sites SET domain = ? WHERE id = ?", domain, id); err != nil {

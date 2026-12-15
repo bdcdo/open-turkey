@@ -91,28 +91,14 @@ var startCmd = &cobra.Command{
 		// Close the connection on return, including error returns.
 		defer database.Close()
 
-		// Step 2. Look up the block and verify that it contains sites or apps.
-		// Activating an empty block would have no effect.
-		detail, err := database.GetBlock(blockName)
-		if err != nil {
-			return err
-		}
-
-		if len(detail.Sites) == 0 && len(detail.Apps) == 0 {
-			return fmt.Errorf("block '%s' has no sites or apps. Use 'open-turkey block add-site' or 'open-turkey block add-app' first", blockName)
-		}
-
-		// Step 3. Explain why an already active block cannot be activated again.
-		if detail.Active {
-			return fmt.Errorf("block '%s' is already active", blockName)
-		}
-
-		// Step 4. Record activation in the database.
+		// Step 2. Record activation in the database. ActivateBlock rejects a
+		// missing, empty or already active block in the same statement that
+		// saves the activation.
 		if err := database.ActivateBlock(blockName, useLock, lockChars); err != nil {
 			return err
 		}
 
-		// Step 5. Collect domains and apps from all active blocks. The layers
+		// Step 3. Collect domains and apps from all active blocks. The layers
 		// are global. If social-media blocks facebook.com and games blocks
 		// steam.com, both domains must appear in /etc/hosts, firewall rules and
 		// browser policies.
@@ -126,7 +112,7 @@ var startCmd = &cobra.Command{
 			return fmt.Errorf("could not retrieve blocked apps: %w", err)
 		}
 
-		// Step 6. Apply four independent layers. Each uses a different
+		// Step 4. Apply four independent layers. Each uses a different
 		// mechanism, making them harder to circumvent together.
 
 		// Layer 1. Map blocked domains to the unspecified address 0.0.0.0 in
@@ -156,7 +142,7 @@ var startCmd = &cobra.Command{
 			blocker.KillBlocked(apps)
 		}
 
-		// Step 7. Report successful activation and whether the block is locked.
+		// Step 5. Report successful activation and whether the block is locked.
 		if useLock {
 			fmt.Printf("Activated block '%s' [LOCKED - %d characters to unlock]\n", blockName, lockChars)
 		} else {
@@ -193,31 +179,15 @@ var stopCmd = &cobra.Command{
 		}
 		defer database.Close()
 
-		// Step 2. Only active blocks can be stopped.
-		active, err := database.IsBlockActive(blockName)
-		if err != nil {
-			return err
-		}
-		if !active {
-			return fmt.Errorf("block '%s' is inactive", blockName)
-		}
-
-		// Step 3. Direct users to unlock if the block is locked. This prevents
-		// stop from bypassing the typing challenge.
-		locked, err := database.IsBlockLocked(blockName)
-		if err != nil {
-			return err
-		}
-		if locked {
-			return fmt.Errorf("block '%s' is locked. Use 'open-turkey unlock' first", blockName)
-		}
-
-		// Step 4. Deactivate the block in the database.
-		if err := database.DeactivateBlock(blockName); err != nil {
+		// Step 2. Deactivate the block in the database. StopBlock refuses an
+		// inactive or locked block in the same statement that deactivates it,
+		// so stop cannot bypass the typing challenge of a lock set by a
+		// concurrent start.
+		if err := database.StopBlock(blockName); err != nil {
 			return err
 		}
 
-		// Step 5. Update the enforcement layers for any remaining blocks or
+		// Step 3. Update the enforcement layers for any remaining blocks or
 		// clear them if this was the last one.
 		if err := refreshEnforcement(database); err != nil {
 			return err
@@ -253,15 +223,15 @@ var unlockCmd = &cobra.Command{
 		defer database.Close()
 
 		// Step 2. Run the challenge and deactivate the block if it succeeds.
-		unlocked, err := unlockBlock(database, blockName, os.Stdin, os.Stdout)
+		unlocked, err := unlockBlock(database, blockName, cmd.InOrStdin(), cmd.OutOrStdout())
 		if err != nil {
 			return err
 		}
 
-		// Step 3. Leave the lock in place if the challenge fails.
+		// Step 3. Leave the lock in place if the challenge fails. Execute
+		// prints the message and exits with status 1 after the deferred Close.
 		if !unlocked {
-			fmt.Println("Unlock failed. The block remains active and locked.")
-			os.Exit(1)
+			return errUnlockFailed
 		}
 
 		// Step 4. Refresh or clear enforcement just as stop does.
@@ -399,6 +369,10 @@ func lockCharsToSave(useLock, lockCharsSet bool, lockChars int) (int, error) {
 // deactivates it if the user types the challenge exactly. It returns false and
 // leaves the block active and locked after a mismatch.
 //
+// The challenge can take an hour. Meanwhile another terminal may unlock the
+// block and start it again, perhaps with a longer lock. Deactivation therefore
+// names the activation checked here, and a newer one stays in effect.
+//
 // Versions before the length limits could save any --lock-chars value. Such a
 // value must not crash the challenge or make it impossible to complete, and it
 // must not release the block either. lock.UsableLength maps it to a valid
@@ -435,8 +409,8 @@ func unlockBlock(database *db.DB, blockName string, in io.Reader, out io.Writer)
 		return false, nil
 	}
 
-	// Deactivate the block after a successful challenge.
-	if err := database.DeactivateBlock(blockName); err != nil {
+	// Deactivate the activation checked above after a successful challenge.
+	if err := database.DeactivateActivation(blockName, detail.ActivationID); err != nil {
 		return false, err
 	}
 	return true, nil

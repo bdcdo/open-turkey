@@ -30,10 +30,10 @@ func TestLockedBlockRejectsEdits(t *testing.T) {
 		site bool
 		edit func(*DB) error
 	}{
-		{"add sites", true, func(d *DB) error { return d.AddSites(name, []string{"example.com", "example.org"}) }},
-		{"remove last site", true, func(d *DB) error { return d.RemoveSites(name, []string{"instagram.com"}) }},
-		{"add apps", false, func(d *DB) error { return d.AddApps(name, []string{"telegram", "slack"}) }},
-		{"remove last app", false, func(d *DB) error { return d.RemoveApps(name, []string{"discord"}) }},
+		{"add sites", true, func(d *DB) error { _, err := d.AddSites(name, []string{"example.com", "example.org"}); return err }},
+		{"remove last site", true, func(d *DB) error { _, err := d.RemoveSites(name, []string{"instagram.com"}); return err }},
+		{"add apps", false, func(d *DB) error { _, err := d.AddApps(name, []string{"telegram", "slack"}); return err }},
+		{"remove last app", false, func(d *DB) error { _, err := d.RemoveApps(name, []string{"discord"}); return err }},
 		{"normalize a site", true, func(d *DB) error {
 			sites, err := d.GetAllSitesRaw()
 			if err != nil {
@@ -48,10 +48,10 @@ func TestLockedBlockRejectsEdits(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.site {
-				if err := d.AddSites(name, []string{"instagram.com"}); err != nil {
+				if _, err := d.AddSites(name, []string{"instagram.com"}); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := d.AddApps(name, []string{"discord"}); err != nil {
+			} else if _, err := d.AddApps(name, []string{"discord"}); err != nil {
 				t.Fatal(err)
 			}
 			if err := d.ActivateBlock(name, true, 300); err != nil {
@@ -74,7 +74,7 @@ func TestLockedBlockRejectsEdits(t *testing.T) {
 			if !reflect.DeepEqual(before, after) {
 				t.Fatalf("locked block changed from %+v to %+v", before, after)
 			}
-			if err := d.DeactivateBlock(name); err != nil {
+			if err := d.DeactivateActivation(name, before.ActivationID); err != nil {
 				t.Fatal(err)
 			}
 			if err := tc.edit(d); err != nil {
@@ -90,22 +90,22 @@ func TestActiveUnlockedBlockAllowsEdits(t *testing.T) {
 	if err := d.CreateBlock(name); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.AddSites(name, []string{"example.com"}); err != nil {
+	if _, err := d.AddSites(name, []string{"example.com"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.ActivateBlock(name, false, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.AddSites(name, []string{"example.org"}); err != nil {
+	if _, err := d.AddSites(name, []string{"example.org"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.AddApps(name, []string{"discord"}); err != nil {
+	if _, err := d.AddApps(name, []string{"discord"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.RemoveSites(name, []string{"example.org"}); err != nil {
+	if _, err := d.RemoveSites(name, []string{"example.org"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.RemoveApps(name, []string{"discord"}); err != nil {
+	if _, err := d.RemoveApps(name, []string{"discord"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -129,7 +129,7 @@ func TestActivateBlockChecksChallengeLength(t *testing.T) {
 		if err := d.CreateBlock(name); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.AddSites(name, []string{"instagram.com"}); err != nil {
+		if _, err := d.AddSites(name, []string{"instagram.com"}); err != nil {
 			t.Fatal(err)
 		}
 		err := d.ActivateBlock(name, tc.locked, tc.lockChars)
@@ -143,5 +143,147 @@ func TestActivateBlockChecksChallengeLength(t *testing.T) {
 		if detail.Active != tc.valid || detail.Locked != (tc.valid && tc.locked) || (tc.valid && detail.LockChars != tc.lockChars) {
 			t.Errorf("ActivateBlock(locked=%v, lockChars=%d) saved %+v", tc.locked, tc.lockChars, detail)
 		}
+	}
+}
+
+// activeBlock creates a block with one site and one app and activates it.
+func activeBlock(t *testing.T, d *DB, name string, locked bool) *BlockDetail {
+	t.Helper()
+	if err := d.CreateBlock(name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddSites(name, []string{"example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddApps(name, []string{"discord"}); err != nil {
+		t.Fatal(err)
+	}
+	lockChars := 0
+	if locked {
+		lockChars = lock.DefaultLockChars
+	}
+	if err := d.ActivateBlock(name, locked, lockChars); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := d.GetBlock(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !detail.Active || detail.ActivationID == 0 {
+		t.Fatalf("activation not recorded: %+v", detail)
+	}
+	return detail
+}
+
+func TestStopBlockOnlyStopsUnlockedBlocks(t *testing.T) {
+	d := newTestDB(t)
+	activeBlock(t, d, "locked", true)
+	activeBlock(t, d, "unlocked", false)
+	if err := d.CreateBlock("inactive"); err != nil {
+		t.Fatal(err)
+	}
+	for name, message := range map[string]string{
+		"missing":  "was not found",
+		"inactive": "is inactive",
+		"locked":   "open-turkey unlock",
+	} {
+		if err := d.StopBlock(name); err == nil || !strings.Contains(err.Error(), message) {
+			t.Errorf("StopBlock(%q) returned %v", name, err)
+		}
+	}
+	if detail, err := d.GetBlock("locked"); err != nil || !detail.Active || !detail.Locked {
+		t.Fatalf("stop changed the locked block: %+v, %v", detail, err)
+	}
+	if err := d.StopBlock("unlocked"); err != nil {
+		t.Fatal(err)
+	}
+	if active, err := d.IsBlockActive("unlocked"); err != nil || active {
+		t.Fatalf("unlocked block still active after stop: %v, %v", active, err)
+	}
+}
+
+func TestDeactivateActivationEndsOnlyTheCheckedActivation(t *testing.T) {
+	d := newTestDB(t)
+	const name = "work"
+	first := activeBlock(t, d, name, true)
+	if err := d.DeactivateActivation(name, first.ActivationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ActivateBlock(name, true, lock.MaxLockChars); err != nil {
+		t.Fatal(err)
+	}
+	second, err := d.GetBlock(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ActivationID == first.ActivationID {
+		t.Fatalf("new activation reused id %d", first.ActivationID)
+	}
+
+	// The first activation's ID no longer ends anything.
+	if err := d.DeactivateActivation(name, first.ActivationID); err == nil || !strings.Contains(err.Error(), "started again") {
+		t.Fatalf("stale activation ID returned %v", err)
+	}
+	// Another block's activation ID does not end this one either.
+	other := activeBlock(t, d, "other", true)
+	if err := d.DeactivateActivation(name, other.ActivationID); err == nil {
+		t.Fatal("deactivated another block's activation")
+	}
+	after, err := d.GetBlock(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(second, after) {
+		t.Fatalf("activation changed from %+v to %+v", second, after)
+	}
+}
+
+func TestRemovingLastRuleDeactivatesBlock(t *testing.T) {
+	d := newTestDB(t)
+	const name = "work"
+	activeBlock(t, d, name, false)
+
+	active, err := d.RemoveSites(name, []string{"example.com"})
+	if err != nil || !active {
+		t.Fatalf("RemoveSites returned %v, %v", active, err)
+	}
+	if still, err := d.IsBlockActive(name); err != nil || !still {
+		t.Fatalf("block with an app left was deactivated: %v, %v", still, err)
+	}
+
+	active, err = d.RemoveApps(name, []string{"discord"})
+	if err != nil || !active {
+		t.Fatalf("RemoveApps returned %v, %v", active, err)
+	}
+	if still, err := d.IsBlockActive(name); err != nil || still {
+		t.Fatalf("empty block still active: %v, %v", still, err)
+	}
+
+	// Edits of an inactive block report that enforcement needs no refresh.
+	if active, err := d.AddSites(name, []string{"example.org"}); err != nil || active {
+		t.Fatalf("AddSites on an inactive block returned %v, %v", active, err)
+	}
+}
+
+func TestActivateBlockRejectsEmptyMissingAndActiveBlocks(t *testing.T) {
+	d := newTestDB(t)
+	if err := d.CreateBlock("empty"); err != nil {
+		t.Fatal(err)
+	}
+	activeBlock(t, d, "active", false)
+	for name, message := range map[string]string{
+		"missing": "was not found",
+		"empty":   "has no sites or apps",
+		"active":  "already active",
+	} {
+		if err := d.ActivateBlock(name, true, lock.DefaultLockChars); err == nil || !strings.Contains(err.Error(), message) {
+			t.Errorf("ActivateBlock(%q) returned %v", name, err)
+		}
+	}
+	if active, err := d.IsBlockActive("empty"); err != nil || active {
+		t.Fatalf("empty block was activated: %v, %v", active, err)
+	}
+	if detail, err := d.GetBlock("active"); err != nil || detail.Locked {
+		t.Fatalf("second activation changed the block: %+v, %v", detail, err)
 	}
 }

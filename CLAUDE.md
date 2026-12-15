@@ -37,6 +37,16 @@ Run `CGO_ENABLED=0 go build ./...` to build all packages and
   4,095-character line limit of a Linux terminal. `ActivateBlock` rejects
   other values before saving. For lengths saved by older versions, `unlock` uses
   `lock.UsableLength` and keeps the block locked until the challenge succeeds.
+- Every check that guards a write to `active_blocks` runs in the same SQLite
+  statement or transaction as the write. `ActivateBlock` refuses empty blocks,
+  `StopBlock` deletes only an unlocked row, and the site and app edits check the
+  lock and deactivate a block they empty in one transaction. `unlock` ends the
+  activation it checked through its `ActivationID`. If another terminal stopped
+  or restarted the block during the challenge, the newer activation stays in effect.
+- Commands use `RunE` and return errors. They never call `os.Exit`, which would
+  skip `defer database.Close()`. `Execute` prints `Error: ...` and exits with
+  status 1. A failed unlock challenge returns `errUnlockFailed`, which `Execute`
+  prints without that prefix.
 
 ## System installation
 

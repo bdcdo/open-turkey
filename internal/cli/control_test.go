@@ -45,7 +45,7 @@ func lockedBlock(t *testing.T, name string, savedLockChars int) *db.DB {
 	if err := database.CreateBlock(name); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.AddSites(name, []string{"instagram.com"}); err != nil {
+	if _, err := database.AddSites(name, []string{"instagram.com"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.ActivateBlock(name, true, lock.DefaultLockChars); err != nil {
@@ -90,7 +90,7 @@ func TestUnlockBlock(t *testing.T) {
 			if !detail.Active || !detail.Locked || detail.LockChars != saved {
 				t.Fatalf("wrong answer changed the block to %+v", detail)
 			}
-			if err := database.RemoveSites(name, []string{"instagram.com"}); err == nil || !strings.Contains(err.Error(), "open-turkey unlock") {
+			if _, err := database.RemoveSites(name, []string{"instagram.com"}); err == nil || !strings.Contains(err.Error(), "open-turkey unlock") {
 				t.Fatalf("locked block accepted an edit: %v", err)
 			}
 
@@ -104,7 +104,7 @@ func TestUnlockBlock(t *testing.T) {
 			if active, err := database.IsBlockActive(name); err != nil || active {
 				t.Fatalf("block still active after unlock: %v, %v", active, err)
 			}
-			if err := database.RemoveSites(name, []string{"instagram.com"}); err != nil {
+			if _, err := database.RemoveSites(name, []string{"instagram.com"}); err != nil {
 				t.Fatalf("edit after unlock: %v", err)
 			}
 		})
@@ -117,7 +117,7 @@ func TestUnlockBlockRequiresActiveLockedBlock(t *testing.T) {
 		if err := database.CreateBlock(name); err != nil {
 			t.Fatal(err)
 		}
-		if err := database.AddSites(name, []string{"example.com"}); err != nil {
+		if _, err := database.AddSites(name, []string{"example.com"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -136,6 +136,47 @@ func TestUnlockBlockRequiresActiveLockedBlock(t *testing.T) {
 		}
 		if out.Len() != 0 {
 			t.Errorf("unlockBlock(%q) showed a challenge:\n%s", name, out.String())
+		}
+	}
+}
+
+// TestStaleUnlockKeepsNewActivation reproduces two terminals. Terminal A shows
+// a challenge. While the user types it, terminal B completes its own unlock and
+// starts the block again, with or without a new lock. Typing A's old challenge
+// must not end B's activation.
+func TestStaleUnlockKeepsNewActivation(t *testing.T) {
+	const name = "work"
+	for _, relock := range []bool{true, false} {
+		database := lockedBlock(t, name, lock.DefaultLockChars)
+		right := func(c string) string { return c }
+
+		var outA bytes.Buffer
+		answerA := func(challenge string) string {
+			var outB bytes.Buffer
+			unlocked, err := unlockBlock(database, name, locktest.Answer(&outB, right), &outB)
+			if err != nil || !unlocked {
+				t.Fatalf("terminal B unlock returned %v, %v", unlocked, err)
+			}
+			lockChars := 0
+			if relock {
+				lockChars = lock.MaxLockChars
+			}
+			if err := database.ActivateBlock(name, relock, lockChars); err != nil {
+				t.Fatal(err)
+			}
+			return challenge
+		}
+		unlocked, err := unlockBlock(database, name, locktest.Answer(&outA, answerA), &outA)
+		if unlocked || err == nil || !strings.Contains(err.Error(), "started again") {
+			t.Errorf("relock=%v: stale unlock returned %v, %v", relock, unlocked, err)
+		}
+
+		detail, err := database.GetBlock(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !detail.Active || detail.Locked != relock || (relock && detail.LockChars != lock.MaxLockChars) {
+			t.Errorf("relock=%v: stale unlock changed the new activation to %+v", relock, detail)
 		}
 	}
 }

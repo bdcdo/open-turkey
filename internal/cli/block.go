@@ -28,14 +28,16 @@ import (
 
 // Database helper
 
+// dbPath is the database the commands open. The db package owns
+// DefaultDBPath. Tests point dbPath at a temporary file.
+var dbPath = db.DefaultDBPath
+
 // openDB opens the SQLite connection. SQLite can create a database file, but its
-// parent directory must already exist, so create it with os.MkdirAll first. The
-// db package owns DefaultDBPath. A configurable path, for example a CLI flag,
-// could replace that constant here.
+// parent directory must already exist, so create it with os.MkdirAll first.
 func openDB() (*db.DB, error) {
 	// filepath.Dir extracts the parent directory. For example,
 	// /var/lib/open-turkey/open-turkey.db becomes /var/lib/open-turkey.
-	dir := filepath.Dir(db.DefaultDBPath)
+	dir := filepath.Dir(dbPath)
 
 	// MkdirAll creates missing parents and leaves existing directories alone.
 	// Mode 0755 gives the owner read, write and execute access and everyone else
@@ -44,7 +46,28 @@ func openDB() (*db.DB, error) {
 		return nil, fmt.Errorf("could not create database directory '%s': %w", dir, err)
 	}
 
-	return db.OpenDB(db.DefaultDBPath)
+	return db.OpenDB(dbPath)
+}
+
+// editBlock opens the database, runs one edit of a block's sites or apps and,
+// if the block was active, refreshes enforcement so the change takes effect.
+// The db edit methods check the lock and, for a removal that empties an active
+// block, deactivate it in their own transaction.
+func editBlock(edit func(*db.DB) (active bool, err error)) error {
+	database, err := openDB()
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+
+	active, err := edit(database)
+	if err != nil {
+		return err
+	}
+	if active {
+		return refreshEnforcement(database)
+	}
+	return nil
 }
 
 // Parent command — block
@@ -68,15 +91,14 @@ var blockCreateCmd = &cobra.Command{
 	// ExactArgs(1) tells Cobra to report an error if the user supplies zero or
 	// more than one argument.
 	Args: cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		// The first argument holds the block name.
 		name := args[0]
 
 		// Open the database.
 		database, err := openDB()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		// Defer closing the database until the function returns, including error
 		// returns.
@@ -84,11 +106,11 @@ var blockCreateCmd = &cobra.Command{
 
 		// Ask the db package to create the block.
 		if err := database.CreateBlock(name); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 
 		fmt.Printf("Created block '%s'.\n", name)
+		return nil
 	},
 }
 
@@ -103,7 +125,7 @@ var blockAddSiteCmd = &cobra.Command{
 	Short: "Add sites to a block",
 	// MinimumNArgs(2) requires a block name and at least one domain.
 	Args: cobra.MinimumNArgs(2),
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		// The first argument names the block.
 		name := args[0]
 		// The slice args[1:] contains all arguments from the second one onward.
@@ -114,31 +136,12 @@ var blockAddSiteCmd = &cobra.Command{
 			domains[i] = blocker.NormalizeDomain(d)
 		}
 
-		database, err := openDB()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-		defer database.Close()
-
-		if err := database.AddSites(name, domains); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-
-		active, err := database.IsBlockActive(name)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-		if active {
-			if err := refreshEnforcement(database); err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
+		if err := editBlock(func(d *db.DB) (bool, error) { return d.AddSites(name, domains) }); err != nil {
+			return err
 		}
 
 		fmt.Printf("Added sites to block '%s'.\n", name)
+		return nil
 	},
 }
 
@@ -151,7 +154,7 @@ var blockRemoveSiteCmd = &cobra.Command{
 	Use:   "remove-site <block> <domain>...",
 	Short: "Remove sites from a block",
 	Args:  cobra.MinimumNArgs(2),
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 		// Normalize each domain to match the stored value.
 		domains := make([]string, len(args[1:]))
@@ -159,47 +162,14 @@ var blockRemoveSiteCmd = &cobra.Command{
 			domains[i] = blocker.NormalizeDomain(d)
 		}
 
-		database, err := openDB()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-		defer database.Close()
-
-		if err := database.RemoveSites(name, domains); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-
-		active, err := database.IsBlockActive(name)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-		if active {
-			// Deactivate empty blocks so no block stays active without rules.
-			// This also clears the enforcement layers if no other blocks remain
-			// active.
-			detail, err := database.GetBlock(name)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
-
-			if len(detail.Sites) == 0 && len(detail.Apps) == 0 {
-				if err := database.DeactivateBlock(name); err != nil {
-					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-					os.Exit(1)
-				}
-			}
-
-			if err := refreshEnforcement(database); err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
+		// RemoveSites deactivates the block if it has no sites or apps left.
+		// Refreshing enforcement then clears its rules.
+		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveSites(name, domains) }); err != nil {
+			return err
 		}
 
 		fmt.Printf("Removed sites from block '%s'.\n", name)
+		return nil
 	},
 }
 
@@ -214,36 +184,17 @@ var blockAddAppCmd = &cobra.Command{
 	Short: "Add apps to a block",
 	// Like add-site, this requires a block name and at least one process.
 	Args: cobra.MinimumNArgs(2),
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 		// Process names to block, for example "discord" and "telegram".
 		processNames := args[1:]
 
-		database, err := openDB()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-		defer database.Close()
-
-		if err := database.AddApps(name, processNames); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-
-		active, err := database.IsBlockActive(name)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-		if active {
-			if err := refreshEnforcement(database); err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
+		if err := editBlock(func(d *db.DB) (bool, error) { return d.AddApps(name, processNames) }); err != nil {
+			return err
 		}
 
 		fmt.Printf("Added apps to block '%s'.\n", name)
+		return nil
 	},
 }
 
@@ -256,48 +207,17 @@ var blockRemoveAppCmd = &cobra.Command{
 	Use:   "remove-app <block> <process>...",
 	Short: "Remove apps from a block",
 	Args:  cobra.MinimumNArgs(2),
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 		processNames := args[1:]
 
-		database, err := openDB()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-		defer database.Close()
-
-		if err := database.RemoveApps(name, processNames); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-
-		active, err := database.IsBlockActive(name)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-		if active {
-			detail, err := database.GetBlock(name)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
-
-			if len(detail.Sites) == 0 && len(detail.Apps) == 0 {
-				if err := database.DeactivateBlock(name); err != nil {
-					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-					os.Exit(1)
-				}
-			}
-
-			if err := refreshEnforcement(database); err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
+		// Like remove-site, this deactivates a block left without rules.
+		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveApps(name, processNames) }); err != nil {
+			return err
 		}
 
 		fmt.Printf("Removed apps from block '%s'.\n", name)
+		return nil
 	},
 }
 
@@ -310,25 +230,23 @@ var blockRemoveAppCmd = &cobra.Command{
 var blockListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List all blocks",
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		database, err := openDB()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		defer database.Close()
 
 		// ListBlocks returns a slice of blocks with counts.
 		blocks, err := database.ListBlocks()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 
 		// Explain why the table is empty when no blocks exist.
 		if len(blocks) == 0 {
 			fmt.Println("No blocks configured.")
-			return
+			return nil
 		}
 
 		// Print the header. The %-20s and %-6s formats left-align text in
@@ -341,6 +259,7 @@ var blockListCmd = &cobra.Command{
 			// integer and %s for the creation date.
 			fmt.Printf("%-20s %-6d %-6d %s\n", b.Name, b.SiteCount, b.AppCount, b.CreatedAt)
 		}
+		return nil
 	},
 }
 
@@ -354,21 +273,19 @@ var blockInfoCmd = &cobra.Command{
 	Use:   "info <name>",
 	Short: "Show block details",
 	Args:  cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 
 		database, err := openDB()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		defer database.Close()
 
 		// GetBlock returns a pointer to a complete BlockDetail.
 		block, err := database.GetBlock(name)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 
 		// Show the basic block information.
@@ -411,6 +328,7 @@ var blockInfoCmd = &cobra.Command{
 		} else {
 			fmt.Println("Blocked apps: none")
 		}
+		return nil
 	},
 }
 
@@ -424,22 +342,21 @@ var blockRemoveCmd = &cobra.Command{
 	Use:   "remove <name>",
 	Short: "Remove a block",
 	Args:  cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 
 		database, err := openDB()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		defer database.Close()
 
 		if err := database.RemoveBlock(name); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 
 		fmt.Printf("Removed block '%s'.\n", name)
+		return nil
 	},
 }
 
