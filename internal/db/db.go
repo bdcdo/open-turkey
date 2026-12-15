@@ -232,10 +232,11 @@ func openDB(dbPath string, busyTimeout time.Duration) (*DB, error) {
 //
 // Every enforcement layer normalizes each value again with the same rules
 // functions and skips a blank one, so with these functions every block, locked
-// or not, blocks the same sites and apps before and after the migration. Only
-// values that the older rules turned into hosts no layer could block, such as
-// "2001:db8:" or "a.com\n6.6.6.6 bank.com", are deleted. It never changes an
-// activation or its lock, even when a block is left empty.
+// or not, blocks the same sites and apps before and after the migration. What
+// version 2 changes is the rule itself: a site that held no host name, such as
+// "a.com\n6.6.6.6 bank.com" or "[::1]:80", is deleted, and one such as
+// ".example.com" or "example.com?ref=x" now blocks example.com. The migration
+// never changes an activation or its lock, even when a block is left empty.
 //
 // user_version is not a connection setting, which openDB passes in the
 // connection string. SQLite stores it in the file header, so setting it inside
@@ -254,7 +255,9 @@ func migrate(conn *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	for ; version < schemaVersion; version++ {
+	// No version of Open Turkey saves a negative user_version. Every step is
+	// idempotent, so running them all again is safe.
+	for version = max(version, 0); version < schemaVersion; version++ {
 		if err := migrations[version](tx); err != nil {
 			return err
 		}
@@ -400,19 +403,19 @@ func (d *DB) AddApps(blockName string, processNames []string) (added int, existi
 }
 
 // ruleKind holds what the edits need to know about sites or apps. name labels
-// the values in errors.
+// the values in errors, and invalid says why normalize rejected one.
 type ruleKind struct {
-	name      string
-	normalize func(string) string
+	name, invalid string
+	normalize     func(string) string
 	// insert skips a value the block already has.
 	insert, remove string
 }
 
 var (
-	siteRules = ruleKind{"domain", rules.NormalizeDomain,
+	siteRules = ruleKind{"domain", "it holds no host name, such as example.com", rules.NormalizeDomain,
 		"INSERT INTO sites (block_id, domain) VALUES (?, ?) ON CONFLICT (block_id, domain) DO NOTHING",
 		"DELETE FROM sites WHERE block_id = ? AND domain = ?"}
-	appRules = ruleKind{"process name", rules.NormalizeProcessName,
+	appRules = ruleKind{"process name", "it is blank", rules.NormalizeProcessName,
 		"INSERT INTO apps (block_id, process_name) VALUES (?, ?) ON CONFLICT (block_id, process_name) DO NOTHING",
 		"DELETE FROM apps WHERE block_id = ? AND process_name = ?"}
 )
@@ -420,7 +423,7 @@ var (
 // addRules inserts each normalized value in one transaction and returns how
 // many it added and which the block already had.
 func (d *DB) addRules(blockName string, values []string, kind ruleKind) (added int, existing []string, active bool, err error) {
-	values, err = normalizeAll(values, kind.name, kind.normalize)
+	values, err = normalizeAll(values, kind)
 	if err != nil {
 		return 0, nil, false, err
 	}
@@ -462,17 +465,17 @@ func (d *DB) addRules(blockName string, values []string, kind ruleKind) (added i
 	return len(values) - len(existing), existing, active, nil
 }
 
-// normalizeAll applies normalize to each value and drops repeats, so a value
-// given twice is added or removed once. It rejects a value that is blank after
-// normalization, such as "https://", because no enforcement layer could block
-// it. The error quotes that value as given.
-func normalizeAll(values []string, kind string, normalize func(string) string) ([]string, error) {
+// normalizeAll applies kind.normalize to each value and drops repeats, so a
+// value given twice is added or removed once. It rejects a value that is blank
+// after normalization, such as "https://" or "a.com b.com", because no
+// enforcement layer could block it. The error quotes that value as given.
+func normalizeAll(values []string, kind ruleKind) ([]string, error) {
 	normalized := make([]string, 0, len(values))
 	seen := make(map[string]bool, len(values))
 	for _, value := range values {
-		n := normalize(value)
+		n := kind.normalize(value)
 		if n == "" {
-			return nil, fmt.Errorf("invalid %s %q: it names nothing to block", kind, value)
+			return nil, fmt.Errorf("invalid %s %q: %s", kind.name, value, kind.invalid)
 		}
 		if !seen[n] {
 			seen[n] = true
@@ -506,7 +509,7 @@ func (d *DB) RemoveApps(blockName string, processNames []string) (active bool, e
 // removeRules deletes each normalized value in one transaction and fails if a
 // value is not in the block.
 func (d *DB) removeRules(blockName string, values []string, kind ruleKind) (active bool, err error) {
-	values, err = normalizeAll(values, kind.name, kind.normalize)
+	values, err = normalizeAll(values, kind)
 	if err != nil {
 		return false, err
 	}

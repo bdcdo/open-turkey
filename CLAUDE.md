@@ -37,10 +37,12 @@ Run `CGO_ENABLED=0 go build ./...` to build all packages and
   must stay idempotent (`FuzzNormalizeIsIdempotent`). The stored form of a site
   is a valid host name or `""`: labels of 1 to 63 bytes with letters, digits,
   `-` and `_`, separated by dots, 253 bytes in all. Letters and digits may be
-  Unicode, and an IPv4 address counts; an IPv6 address does not. `/etc/hosts`
-  gets one line per value, written as root, so a value with a newline or a
-  space would add lines to it (`TestApplyHostsWritesOnlyHostNames`; the fuzz
-  test also checks that the output is a host name).
+  Unicode (only ASCII names have their length checked), and an IPv4 address
+  counts; an IPv6 address does not. Leading dots and `*.` wildcards are
+  stripped, and a query or fragment is cut like a path. `/etc/hosts` gets one
+  line per value, written as root, so a value with a newline or a space would
+  add lines to it (`TestApplyHostsWritesOnlyHostNames`; the fuzz test also
+  checks that the output is a host name).
 - The `db` edits (`AddSites`, `AddApps`, `RemoveSites`, `RemoveApps`)
   normalize their values with the `rules` functions, drop repeats and reject a
   value that is empty after normalization, such as `https://`, with an error

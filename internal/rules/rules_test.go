@@ -53,6 +53,11 @@ var domainCases = []struct {
 	{"strip leading dot", ".example.com", "example.com"},
 	{"strip every leading dot", "..example.com", "example.com"},
 	{"empty label", "a..com", ""},
+	{"strip a leading wildcard", "*.example.com", "example.com"},
+	{"strip a wildcard in a URL", "https://*.example.com/", "example.com"},
+	{"strip repeated wildcards", "*.*.example.com", "example.com"},
+	{"wildcard only", "*.", ""},
+	{"wildcard inside a label", "*a.com", ""},
 	{"underscore in a label", "my_site.example.com", "my_site.example.com"},
 	{"hyphen inside a label", "my-site.com", "my-site.com"},
 	{"hyphen at the start of a label", "-a.com", ""},
@@ -64,6 +69,9 @@ var domainCases = []struct {
 	{"label of 64 bytes", strings.Repeat("a", 64) + ".com", ""},
 	{"name of 253 bytes", longName(253), longName(253)},
 	{"name of 254 bytes", longName(254), ""},
+	// DNS limits the ASCII form ("xn--...") of a Unicode label, not its UTF-8
+	// bytes, so only ASCII names have their length checked.
+	{"Unicode label of 66 bytes", strings.Repeat("日", 22) + ".jp", strings.Repeat("日", 22) + ".jp"},
 }
 
 // longName returns a host name of n bytes made of labels of at most 63.
@@ -93,13 +101,18 @@ func TestNormalizeDomain(t *testing.T) {
 
 // looksLikeHostName checks a host name rune by rune, apart from isHostName, so
 // the fuzz test does not trust the function it tests: labels of 1 to 63 bytes
-// with letters, digits, marks, "-" and "_", 253 bytes in all.
+// with letters, digits, marks, "-" and "_", 253 bytes in all. Only an ASCII
+// name has its length checked.
 func looksLikeHostName(s string) bool {
-	if len(s) > 253 {
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		ascii = ascii && s[i] < 0x80
+	}
+	if ascii && len(s) > 253 {
 		return false
 	}
 	for _, label := range strings.Split(s, ".") {
-		if len(label) < 1 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		if len(label) < 1 || ascii && len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
 		for _, r := range label {

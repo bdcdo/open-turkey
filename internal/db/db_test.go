@@ -531,7 +531,7 @@ func TestOpenDBMigratesVersion1Sites(t *testing.T) {
 		INSERT INTO sites (id, block_id, domain) VALUES
 			(101, 1, 'example.com'), (102, 1, 'example.com?ref=x'), (103, 1, 'example.com#x'),
 			(104, 1, '.example.com'), (105, 1, 'b.com?x'), (106, 1, ` + injection + `),
-			(107, 1, '[::1]:80'), (108, 1, 'exa mple.com'),
+			(107, 1, '[::1]:80'), (108, 1, 'exa mple.com'), (109, 1, '*.c.com'),
 			(201, 2, '.d.com'), (202, 2, 'd.com#top'), (203, 2, 'x' || char(9) || 'y.com'),
 			(301, 3, ` + injection + `);
 		INSERT INTO apps (block_id, process_name) VALUES (1, 'discord'), (2, 'steam');
@@ -569,7 +569,7 @@ func TestOpenDBMigratesVersion1Sites(t *testing.T) {
 func checkMigratedVersion1Sites(t *testing.T, d *DB) {
 	t.Helper()
 	want := map[string]*BlockDetail{
-		"locked":  {Sites: []string{"b.com", "example.com"}, Apps: []string{"discord"}, Active: true, ActivationID: 7, Locked: true, LockChars: 300},
+		"locked":  {Sites: []string{"b.com", "c.com", "example.com"}, Apps: []string{"discord"}, Active: true, ActivationID: 7, Locked: true, LockChars: 300},
 		"open":    {Sites: []string{"d.com"}, Apps: []string{"steam"}},
 		"emptied": {Active: true, ActivationID: 9, Locked: true, LockChars: 50},
 	}
@@ -589,8 +589,8 @@ func checkMigratedVersion1Sites(t *testing.T, d *DB) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(domains, []string{"b.com", "example.com"}) {
-		t.Errorf("enforcing %v, want [b.com example.com]", domains)
+	if !reflect.DeepEqual(domains, []string{"b.com", "c.com", "example.com"}) {
+		t.Errorf("enforcing %v, want [b.com c.com example.com]", domains)
 	}
 
 	// The oldest row of each repeated host stays.
@@ -598,8 +598,8 @@ func checkMigratedVersion1Sites(t *testing.T, d *DB) {
 	if err := d.conn.QueryRow(`SELECT group_concat(id, ' ') FROM (SELECT id FROM sites ORDER BY id)`).Scan(&kept); err != nil {
 		t.Fatal(err)
 	}
-	if kept != "101 105 201" {
-		t.Errorf("kept sites %s, want 101 105 201", kept)
+	if kept != "101 105 109 201" {
+		t.Errorf("kept sites %s, want 101 105 109 201", kept)
 	}
 	version, err := userVersion(d.conn.QueryRow)
 	if err != nil {
@@ -607,6 +607,40 @@ func checkMigratedVersion1Sites(t *testing.T, d *DB) {
 	}
 	if version != schemaVersion {
 		t.Errorf("user_version = %d, want %d", version, schemaVersion)
+	}
+}
+
+// TestOpenDBMigratesNegativeVersion opens a database whose user_version no
+// version of Open Turkey saves. OpenDB runs every step instead of failing.
+func TestOpenDBMigratesNegativeVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "negative.db")
+	d, err := OpenDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.conn.Exec(`
+		PRAGMA user_version = -1;
+		INSERT INTO blocks (id, name) VALUES (1, 'work');
+		INSERT INTO sites (block_id, domain) VALUES (1, '.a.com');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	d, err = OpenDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	detail, err := d.GetBlock("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := userVersion(d.conn.QueryRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(detail.Sites, []string{"a.com"}) || version != schemaVersion {
+		t.Errorf("sites %v at version %d, want [a.com] at %d", detail.Sites, version, schemaVersion)
 	}
 }
 

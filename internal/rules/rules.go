@@ -61,8 +61,14 @@ func NormalizeDomain(input string) string {
 	}
 
 	// Strip every leading and trailing dot and space, as in ".example.com" or
-	// "example.com. ".
+	// "example.com. ", and a leading "*." wildcard, as in "*.example.com".
+	// Every layer that blocks example.com also blocks its subdomains, or
+	// blocks www.example.com in the hosts file, so "*.example.com" blocks at
+	// least what Firefox blocked for it before.
 	s = strings.TrimFunc(s, func(r rune) bool { return r == '.' || unicode.IsSpace(r) })
+	for strings.HasPrefix(s, "*.") {
+		s = strings.TrimLeft(s[1:], ".")
+	}
 	if !isHostName(s) {
 		return ""
 	}
@@ -84,13 +90,17 @@ const (
 // Letters and digits may be Unicode, as in "café.com", because the CLI has
 // always saved them. A combining mark, as in the decomposed "é", counts as a
 // letter. Spaces, control and format characters, punctuation and symbols
-// never do, so a host name cannot add a line or a comment to /etc/hosts.
+// never do, so a host name cannot add a line or a comment to /etc/hosts. DNS
+// limits the length of the ASCII form of a Unicode name ("xn--..."), which can
+// be shorter than its UTF-8 bytes, so only an ASCII name has its length
+// checked.
 func isHostName(s string) bool {
-	if s == "" || len(s) > maxHostNameLen {
+	ascii := !strings.ContainsFunc(s, func(r rune) bool { return r > unicode.MaxASCII })
+	if s == "" || ascii && len(s) > maxHostNameLen {
 		return false
 	}
 	for _, label := range strings.Split(s, ".") {
-		if label == "" || len(label) > maxLabelLen ||
+		if label == "" || ascii && len(label) > maxLabelLen ||
 			strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
 			return false
 		}
