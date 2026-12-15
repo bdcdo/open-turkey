@@ -45,7 +45,7 @@ func lockedBlock(t *testing.T, name string, savedLockChars int) *db.DB {
 	if err := database.CreateBlock(name); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := database.AddSites(name, []string{"instagram.com"}); err != nil {
+	if _, _, _, err := database.AddSites(name, []string{"instagram.com"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.ActivateBlock(name, true, lock.DefaultLockChars); err != nil {
@@ -117,7 +117,7 @@ func TestUnlockBlockRequiresActiveLockedBlock(t *testing.T) {
 		if err := database.CreateBlock(name); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := database.AddSites(name, []string{"example.com"}); err != nil {
+		if _, _, _, err := database.AddSites(name, []string{"example.com"}); err != nil {
 			t.Fatal(err)
 		}
 	}

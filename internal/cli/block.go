@@ -23,7 +23,6 @@ import (
 
 	"github.com/brunodcdo/open-turkey/internal/db"
 	"github.com/brunodcdo/open-turkey/internal/lock"
-	"github.com/brunodcdo/open-turkey/internal/rules"
 	"github.com/spf13/cobra"
 )
 
@@ -73,15 +72,16 @@ func editBlock(edit func(*db.DB) (active bool, err error)) error {
 
 // addRules saves values with add, then reports how many it saved and lists
 // those the block already had. kind names the values in the report.
-func addRules(block, kind string, values []string, add func(*db.DB) ([]string, bool, error)) error {
+func addRules(block, kind string, add func(*db.DB) (int, []string, bool, error)) error {
+	var added int
 	var existing []string
 	if err := editBlock(func(d *db.DB) (active bool, err error) {
-		existing, active, err = add(d)
+		added, existing, active, err = add(d)
 		return active, err
 	}); err != nil {
 		return err
 	}
-	fmt.Printf("%s added to block '%s': %d.\n", kind, block, len(values)-len(existing))
+	fmt.Printf("%s added to block '%s': %d.\n", kind, block, added)
 	if len(existing) > 0 {
 		fmt.Printf("Already in the block: %s.\n", strings.Join(existing, ", "))
 	}
@@ -147,11 +147,7 @@ var blockAddSiteCmd = &cobra.Command{
 		// The first argument names the block, and the slice args[1:] holds the
 		// domains.
 		name := args[0]
-		domains, err := rules.Domains(args[1:])
-		if err != nil {
-			return err
-		}
-		return addRules(name, "Sites", domains, func(d *db.DB) ([]string, bool, error) { return d.AddSites(name, domains) })
+		return addRules(name, "Sites", func(d *db.DB) (int, []string, bool, error) { return d.AddSites(name, args[1:]) })
 	},
 }
 
@@ -166,13 +162,7 @@ var blockRemoveSiteCmd = &cobra.Command{
 	Args:  cobra.MinimumNArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-		// Normalize each domain to match the stored value.
-		domains, err := rules.Domains(args[1:])
-		if err != nil {
-			return err
-		}
-
-		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveSites(name, domains) }); err != nil {
+		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveSites(name, args[1:]) }); err != nil {
 			return err
 		}
 
@@ -195,11 +185,7 @@ var blockAddAppCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 		// Process names to block, for example "discord" and "telegram".
-		processNames, err := rules.ProcessNames(args[1:])
-		if err != nil {
-			return err
-		}
-		return addRules(name, "Apps", processNames, func(d *db.DB) ([]string, bool, error) { return d.AddApps(name, processNames) })
+		return addRules(name, "Apps", func(d *db.DB) (int, []string, bool, error) { return d.AddApps(name, args[1:]) })
 	},
 }
 
@@ -214,12 +200,7 @@ var blockRemoveAppCmd = &cobra.Command{
 	Args:  cobra.MinimumNArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-		processNames, err := rules.ProcessNames(args[1:])
-		if err != nil {
-			return err
-		}
-
-		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveApps(name, processNames) }); err != nil {
+		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveApps(name, args[1:]) }); err != nil {
 			return err
 		}
 

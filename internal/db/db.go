@@ -132,14 +132,6 @@ CREATE TABLE IF NOT EXISTS active_blocks (
 // indexes idx_sites_block_domain and idx_apps_block_process.
 const schemaVersion = 1
 
-// dropUniqueRules lets migrate rewrite values that would repeat another row of
-// their block until the duplicates are deleted. The transaction creates the
-// indexes again before it commits.
-const dropUniqueRules = `
-DROP INDEX IF EXISTS idx_sites_block_domain;
-DROP INDEX IF EXISTS idx_apps_block_process;
-`
-
 // uniqueRules finishes version 1 once every value is normalized. It deletes the
 // values that name nothing to block, keeps the oldest row of each repeated
 // value and creates the unique indexes. They start with block_id, so they also
@@ -223,28 +215,20 @@ func openDB(dbPath string, busyTimeout time.Duration) (*DB, error) {
 
 // migrate brings a database below schemaVersion up to it in one transaction.
 // Reading user_version takes no lock, so opening a migrated database only
-// reads and never waits for another writer.
+// reads and never waits for another writer. The version is read again inside
+// the transaction, in case another process migrated the file in between.
 //
-// Older versions saved sites as typed, process names with capitals, blank
-// values and repeats. Every enforcement layer normalizes each value again with
-// the same idempotent rules functions and skips a blank one, so saving the
-// normalized value and deleting the blank and repeated rows leaves every block,
-// locked or not, blocking the same sites and apps. The migration therefore
-// covers locked blocks too, and it never changes an activation or its lock,
-// even when a block is left empty.
+// Every enforcement layer normalizes each value again with the same rules
+// functions and skips a blank one, so the migration leaves every block, locked
+// or not, blocking the same sites and apps. It never changes an activation or
+// its lock, even when a block is left empty.
 //
 // user_version is not a connection setting, which openDB passes in the
 // connection string. SQLite stores it in the file header, so setting it inside
 // the transaction saves it with the migrated rows or rolls back with them.
-// Every step is idempotent, so a second process that opened the same old file
-// at the same time runs the migration again to the same result.
 func migrate(conn *sql.DB) error {
-	var version int
-	if err := conn.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		return fmt.Errorf("could not read the database version: %w", err)
-	}
-	if version >= schemaVersion {
-		return nil
+	if version, err := userVersion(conn.QueryRow); err != nil || version >= schemaVersion {
+		return err
 	}
 
 	tx, err := conn.Begin()
@@ -252,7 +236,15 @@ func migrate(conn *sql.DB) error {
 		return fmt.Errorf("could not start transaction: %w", err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(dropUniqueRules); err != nil {
+	if version, err := userVersion(tx.QueryRow); err != nil || version >= schemaVersion {
+		return err
+	}
+	// Normalizing can make a value repeat another row of its block until the
+	// repeats are deleted, so the unique indexes are created again afterwards.
+	if _, err := tx.Exec(`
+		DROP INDEX IF EXISTS idx_sites_block_domain;
+		DROP INDEX IF EXISTS idx_apps_block_process;
+	`); err != nil {
 		return fmt.Errorf("could not drop the unique indexes: %w", err)
 	}
 	if err := normalizeColumn(tx, "sites", "domain", rules.NormalizeDomain); err != nil {
@@ -271,6 +263,16 @@ func migrate(conn *sql.DB) error {
 		return fmt.Errorf("could not save the migrated sites and apps: %w", err)
 	}
 	return nil
+}
+
+// userVersion reads the schema version with queryRow, which is the QueryRow of
+// the connection pool or of a transaction.
+func userVersion(queryRow func(string, ...any) *sql.Row) (int, error) {
+	var version int
+	if err := queryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return 0, fmt.Errorf("could not read the database version: %w", err)
+	}
+	return version, nil
 }
 
 // normalizeColumn saves each value of column in table as normalize(value). It
@@ -361,35 +363,51 @@ func editableBlockID(tx *sql.Tx, name string) (id int, active bool, err error) {
 // third insert fails, for example, the first two roll back as well. This keeps
 // the list consistent. A domain the block already has is skipped and returned
 // in existing, because the unique index keeps one row per domain and block.
+// It returns how many domains it added.
 //
 // The edits save and remove each value as rules.Domains or rules.ProcessNames
 // gives it, so every writer stores the form the unique indexes compare. They
-// reject a value that names nothing to block before they open a transaction.
+// reject a value that names nothing to block, quoting it as given, before they
+// open a transaction.
 //
 // AddSites, AddApps, RemoveSites and RemoveApps report whether the block was
 // active when the edit was saved, so the caller knows to refresh enforcement.
-func (d *DB) AddSites(blockName string, domains []string) (existing []string, active bool, err error) {
-	return d.addRules(blockName, domains, rules.Domains, "domain",
-		"INSERT INTO sites (block_id, domain) VALUES (?, ?) ON CONFLICT (block_id, domain) DO NOTHING")
+func (d *DB) AddSites(blockName string, domains []string) (added int, existing []string, active bool, err error) {
+	return d.addRules(blockName, domains, siteRules)
 }
 
 // AddApps adds process names to an existing block, like AddSites.
-func (d *DB) AddApps(blockName string, processNames []string) (existing []string, active bool, err error) {
-	return d.addRules(blockName, processNames, rules.ProcessNames, "process",
-		"INSERT INTO apps (block_id, process_name) VALUES (?, ?) ON CONFLICT (block_id, process_name) DO NOTHING")
+func (d *DB) AddApps(blockName string, processNames []string) (added int, existing []string, active bool, err error) {
+	return d.addRules(blockName, processNames, appRules)
 }
 
-// addRules runs insert, which skips a value the block already has, for each
-// value that normalize returns, in one transaction, and returns the skipped
-// values.
-func (d *DB) addRules(blockName string, values []string, normalize func([]string) ([]string, error), kind, insert string) (existing []string, active bool, err error) {
-	values, err = normalize(values)
+// ruleKind holds what the edits need to know about sites or apps.
+type ruleKind struct {
+	name      string
+	normalize func([]string) ([]string, error)
+	// insert skips a value the block already has.
+	insert, remove string
+}
+
+var (
+	siteRules = ruleKind{"domain", rules.Domains,
+		"INSERT INTO sites (block_id, domain) VALUES (?, ?) ON CONFLICT (block_id, domain) DO NOTHING",
+		"DELETE FROM sites WHERE block_id = ? AND domain = ?"}
+	appRules = ruleKind{"process", rules.ProcessNames,
+		"INSERT INTO apps (block_id, process_name) VALUES (?, ?) ON CONFLICT (block_id, process_name) DO NOTHING",
+		"DELETE FROM apps WHERE block_id = ? AND process_name = ?"}
+)
+
+// addRules inserts each normalized value in one transaction and returns how
+// many it added and which the block already had.
+func (d *DB) addRules(blockName string, values []string, kind ruleKind) (added int, existing []string, active bool, err error) {
+	values, err = kind.normalize(values)
 	if err != nil {
-		return nil, false, err
+		return 0, nil, false, err
 	}
 	tx, err := d.conn.Begin()
 	if err != nil {
-		return nil, false, fmt.Errorf("could not start transaction: %w", err)
+		return 0, nil, false, fmt.Errorf("could not start transaction: %w", err)
 	}
 	// A deferred rollback is safe after a successful commit because it has no
 	// further effect.
@@ -397,21 +415,21 @@ func (d *DB) addRules(blockName string, values []string, normalize func([]string
 
 	blockID, active, err := editableBlockID(tx, blockName)
 	if err != nil {
-		return nil, false, err
+		return 0, nil, false, err
 	}
 
 	// Prepare the statement once and reuse it for each value to avoid preparing
 	// a separate INSERT for every row.
-	stmt, err := tx.Prepare(insert)
+	stmt, err := tx.Prepare(kind.insert)
 	if err != nil {
-		return nil, false, fmt.Errorf("could not prepare %s insertion: %w", kind, err)
+		return 0, nil, false, fmt.Errorf("could not prepare %s insertion: %w", kind.name, err)
 	}
 	defer stmt.Close()
 
 	for _, value := range values {
 		inserted, err := rowsChanged(stmt.Exec(blockID, value))
 		if err != nil {
-			return nil, false, fmt.Errorf("could not add %s '%s' to block '%s': %w", kind, value, blockName, err)
+			return 0, nil, false, fmt.Errorf("could not add %s '%s' to block '%s': %w", kind.name, value, blockName, err)
 		}
 		if inserted == 0 {
 			existing = append(existing, value)
@@ -419,10 +437,10 @@ func (d *DB) addRules(blockName string, values []string, normalize func([]string
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, false, fmt.Errorf("could not save the edit of block '%s': %w", blockName, err)
+		return 0, nil, false, fmt.Errorf("could not save the edit of block '%s': %w", blockName, err)
 	}
 
-	return existing, active, nil
+	return len(values) - len(existing), existing, active, nil
 }
 
 // rowsChanged returns how many rows the statement whose result it receives
@@ -438,18 +456,18 @@ func rowsChanged(result sql.Result, err error) (int64, error) {
 // missing, the operation returns an error and rolls back the batch. An active
 // block left with no sites or apps is deactivated in the same transaction.
 func (d *DB) RemoveSites(blockName string, domains []string) (active bool, err error) {
-	return d.removeRules(blockName, domains, rules.Domains, "domain", "DELETE FROM sites WHERE block_id = ? AND domain = ?")
+	return d.removeRules(blockName, domains, siteRules)
 }
 
 // RemoveApps removes process names from an existing block, like RemoveSites.
 func (d *DB) RemoveApps(blockName string, processNames []string) (active bool, err error) {
-	return d.removeRules(blockName, processNames, rules.ProcessNames, "process", "DELETE FROM apps WHERE block_id = ? AND process_name = ?")
+	return d.removeRules(blockName, processNames, appRules)
 }
 
-// removeRules runs remove for each value that normalize returns, in one
-// transaction, and fails if a value is not in the block.
-func (d *DB) removeRules(blockName string, values []string, normalize func([]string) ([]string, error), kind, remove string) (active bool, err error) {
-	values, err = normalize(values)
+// removeRules deletes each normalized value in one transaction and fails if a
+// value is not in the block.
+func (d *DB) removeRules(blockName string, values []string, kind ruleKind) (active bool, err error) {
+	values, err = kind.normalize(values)
 	if err != nil {
 		return false, err
 	}
@@ -464,19 +482,19 @@ func (d *DB) removeRules(blockName string, values []string, normalize func([]str
 		return false, err
 	}
 
-	stmt, err := tx.Prepare(remove)
+	stmt, err := tx.Prepare(kind.remove)
 	if err != nil {
-		return false, fmt.Errorf("could not prepare %s removal: %w", kind, err)
+		return false, fmt.Errorf("could not prepare %s removal: %w", kind.name, err)
 	}
 	defer stmt.Close()
 
 	for _, value := range values {
 		removed, err := rowsChanged(stmt.Exec(blockID, value))
 		if err != nil {
-			return false, fmt.Errorf("could not remove %s '%s' from block '%s': %w", kind, value, blockName, err)
+			return false, fmt.Errorf("could not remove %s '%s' from block '%s': %w", kind.name, value, blockName, err)
 		}
 		if removed == 0 {
-			return false, fmt.Errorf("%s '%s' was not found in block '%s'", kind, value, blockName)
+			return false, fmt.Errorf("%s '%s' was not found in block '%s'", kind.name, value, blockName)
 		}
 	}
 

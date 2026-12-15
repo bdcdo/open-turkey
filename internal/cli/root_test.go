@@ -32,7 +32,7 @@ func useTestDB(t *testing.T) string {
 		if err := database.CreateBlock(name); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := database.AddSites(name, []string{"example.com"}); err != nil {
+		if _, _, _, err := database.AddSites(name, []string{"example.com"}); err != nil {
 			t.Fatal(err)
 		}
 	}
