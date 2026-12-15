@@ -35,13 +35,13 @@ Run `CGO_ENABLED=0 go build ./...` to build all packages and
   an app (`NormalizeProcessName`). The database saves values in this form, and
   every enforcement layer applies the same function again, so both functions
   must stay idempotent (`FuzzNormalizeIsIdempotent`).
-- The `db` edits (`AddSites`, `AddApps`, `RemoveSites`, `RemoveApps`) pass
-  their values through `rules.Domains` or `rules.ProcessNames`, which normalize
-  them, drop repeats and reject a value that is empty after normalization, such
-  as `https://`, with an error that quotes it. No enforcement layer can block
-  an empty value. The CLI commands pass their arguments as typed, so every
-  writer saves the normalized form. `add-site` and `add-app` skip values the
-  block already has and list them.
+- The `db` edits (`AddSites`, `AddApps`, `RemoveSites`, `RemoveApps`)
+  normalize their values with the `rules` functions, drop repeats and reject a
+  value that is empty after normalization, such as `https://`, with an error
+  that quotes it. No enforcement layer can block an empty value. The CLI
+  commands pass their arguments as typed, so every writer saves the normalized
+  form. `add-site` and `add-app` skip values the block already has and list
+  them.
 - The typing challenge in `internal/lock/` discourages impulsive deactivation.
   A block started with `--lock` must be unlocked before it can be edited or stopped.
   Its length must be from `MinLockChars` (1) to `MaxLockChars` (4000), below the

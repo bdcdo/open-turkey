@@ -484,15 +484,18 @@ func checkMigratedRules(t *testing.T, d *DB) {
 		t.Errorf("enforcing %v and %v", domains, apps)
 	}
 
-	var oldest, version int
+	var oldest int
 	var indexes string
 	if err := d.conn.QueryRow(`
 		SELECT
 			(SELECT id FROM sites WHERE block_id = 1 AND domain = 'a.com'),
-			(SELECT user_version FROM pragma_user_version()),
 			(SELECT group_concat(name, ' ') FROM (
 				SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name))
-	`).Scan(&oldest, &version, &indexes); err != nil {
+	`).Scan(&oldest, &indexes); err != nil {
+		t.Fatal(err)
+	}
+	version, err := userVersion(d.conn.QueryRow)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if oldest != 101 {
@@ -525,6 +528,9 @@ func TestEditsSaveNormalizedValues(t *testing.T) {
 	if added, existing, _, err := d.AddApps(name, []string{" Discord ", "discord", "Éditeur"}); err != nil || added != 2 || len(existing) != 0 {
 		t.Fatalf("AddApps returned %d, %v, %v", added, existing, err)
 	}
+	if added, existing, _, err := d.AddApps(name, []string{"steam", "DISCORD"}); err != nil || added != 1 || !reflect.DeepEqual(existing, []string{"discord"}) {
+		t.Fatalf("AddApps returned %d, %v, %v", added, existing, err)
+	}
 	if _, err := d.RemoveSites(name, []string{"C.COM/path"}); err != nil {
 		t.Fatal(err)
 	}
@@ -548,34 +554,7 @@ func TestEditsSaveNormalizedValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(detail.Sites, []string{"a.com", "b.com"}) || !reflect.DeepEqual(detail.Apps, []string{"discord"}) {
-		t.Errorf("block holds %v and %v", detail.Sites, detail.Apps)
-	}
-}
-
-// TestAddReportsExistingRules adds values the block already has, next to a
-// value repeated in one call. Each is saved once, and only the values the block
-// had before the call are reported as existing.
-func TestAddReportsExistingRules(t *testing.T) {
-	d := newTestDB(t)
-	const name = "work"
-	if err := d.CreateBlock(name); err != nil {
-		t.Fatal(err)
-	}
-	if _, existing, _, err := d.AddSites(name, []string{"a.com", "b.com", "a.com"}); err != nil || len(existing) != 0 {
-		t.Fatalf("AddSites returned %v, %v", existing, err)
-	}
-	if _, existing, _, err := d.AddSites(name, []string{"c.com", "b.com"}); err != nil || !reflect.DeepEqual(existing, []string{"b.com"}) {
-		t.Fatalf("AddSites returned %v, %v", existing, err)
-	}
-	if _, existing, _, err := d.AddApps(name, []string{"discord", "discord"}); err != nil || len(existing) != 0 {
-		t.Fatalf("AddApps returned %v, %v", existing, err)
-	}
-	detail, err := d.GetBlock(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(detail.Sites, []string{"a.com", "b.com", "c.com"}) || !reflect.DeepEqual(detail.Apps, []string{"discord"}) {
+	if !reflect.DeepEqual(detail.Sites, []string{"a.com", "b.com"}) || !reflect.DeepEqual(detail.Apps, []string{"discord", "steam"}) {
 		t.Errorf("block holds %v and %v", detail.Sites, detail.Apps)
 	}
 }

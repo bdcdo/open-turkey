@@ -6,7 +6,6 @@
 package rules
 
 import (
-	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
@@ -68,37 +67,4 @@ func NormalizeDomain(input string) string {
 // has. It returns "" for a blank name.
 func NormalizeProcessName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
-}
-
-// Domains returns the domains to save or remove for the given arguments, as
-// NormalizeDomain gives them and without repeats. See normalizeAll.
-func Domains(args []string) ([]string, error) {
-	return normalizeAll(args, "domain", NormalizeDomain)
-}
-
-// ProcessNames returns the process names to save or remove for the given
-// arguments, as NormalizeProcessName gives them and without repeats. See
-// normalizeAll.
-func ProcessNames(args []string) ([]string, error) {
-	return normalizeAll(args, "process name", NormalizeProcessName)
-}
-
-// normalizeAll applies normalize to each argument and drops repeats, so a
-// value given twice is added or removed once. It rejects an argument that is
-// blank after normalization, such as "https://", because no enforcement layer
-// could block it. The error quotes that argument as given.
-func normalizeAll(args []string, kind string, normalize func(string) string) ([]string, error) {
-	values := make([]string, 0, len(args))
-	seen := make(map[string]bool, len(args))
-	for _, arg := range args {
-		value := normalize(arg)
-		if value == "" {
-			return nil, fmt.Errorf("invalid %s %q: it names nothing to block", kind, arg)
-		}
-		if !seen[value] {
-			seen[value] = true
-			values = append(values, value)
-		}
-	}
-	return values, nil
 }

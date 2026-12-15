@@ -80,7 +80,7 @@ type ActiveBlockDetail struct {
 
 // Database schema
 
-// migrations defines the tables in a single SQL string.
+// schema defines the tables in a single SQL string.
 //
 // The central blocks table requires a unique name to prevent duplicates. The
 // sites and apps tables associate domains and process names with a block. ON
@@ -92,7 +92,7 @@ type ActiveBlockDetail struct {
 // prevents duplicate activations. Rows are inserted and deleted but never
 // updated, and AUTOINCREMENT never reuses an id, so an id names exactly one
 // activation and its lock.
-const migrations = `
+const schema = `
 CREATE TABLE IF NOT EXISTS blocks (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     name       TEXT UNIQUE NOT NULL,
@@ -135,8 +135,7 @@ const schemaVersion = 1
 // uniqueRules finishes version 1 once every value is normalized. It deletes the
 // values that name nothing to block, keeps the oldest row of each repeated
 // value and creates the unique indexes. They start with block_id, so they also
-// serve the lookups by block that the older single-column indexes served, and
-// those are dropped.
+// serve the lookups by block that the older single-column indexes served.
 const uniqueRules = `
 DELETE FROM sites WHERE domain = '';
 DELETE FROM apps  WHERE process_name = '';
@@ -144,8 +143,6 @@ DELETE FROM sites WHERE id NOT IN (SELECT MIN(id) FROM sites GROUP BY block_id, 
 DELETE FROM apps  WHERE id NOT IN (SELECT MIN(id) FROM apps  GROUP BY block_id, process_name);
 CREATE UNIQUE INDEX idx_sites_block_domain  ON sites(block_id, domain);
 CREATE UNIQUE INDEX idx_apps_block_process ON apps(block_id, process_name);
-DROP INDEX IF EXISTS idx_sites_block_id;
-DROP INDEX IF EXISTS idx_apps_block_id;
 `
 
 // Opening and closing the database
@@ -198,9 +195,9 @@ func openDB(dbPath string, busyTimeout time.Duration) (*DB, error) {
 		return nil, fmt.Errorf("could not connect to the database: %w", err)
 	}
 
-	// IF NOT EXISTS makes it safe to run the migrations every time we open the
+	// IF NOT EXISTS makes it safe to create the tables every time we open the
 	// database.
-	if _, err := conn.Exec(migrations); err != nil {
+	if _, err := conn.Exec(schema); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("could not create database tables: %w", err)
 	}
@@ -243,11 +240,14 @@ func migrate(conn *sql.DB) error {
 	}
 	// Normalizing can make a value repeat another row of its block until the
 	// repeats are deleted, so the unique indexes are created again afterwards.
+	// The unique indexes replace the single-column ones of older databases.
 	if _, err := tx.Exec(`
 		DROP INDEX IF EXISTS idx_sites_block_domain;
 		DROP INDEX IF EXISTS idx_apps_block_process;
+		DROP INDEX IF EXISTS idx_sites_block_id;
+		DROP INDEX IF EXISTS idx_apps_block_id;
 	`); err != nil {
-		return fmt.Errorf("could not drop the unique indexes: %w", err)
+		return fmt.Errorf("could not drop the indexes: %w", err)
 	}
 	if err := normalizeColumn(tx, "sites", "domain", rules.NormalizeDomain); err != nil {
 		return err
@@ -367,10 +367,9 @@ func editableBlockID(tx *sql.Tx, name string) (id int, active bool, err error) {
 // in existing, because the unique index keeps one row per domain and block.
 // It returns how many domains it added.
 //
-// The edits save and remove each value as rules.Domains or rules.ProcessNames
-// gives it, so every writer stores the form the unique indexes compare. They
-// reject a value that names nothing to block, quoting it as given, before they
-// open a transaction.
+// The edits save and remove each value as rules.NormalizeDomain or
+// rules.NormalizeProcessName gives it, so every writer stores the form the
+// unique indexes compare. See normalizeAll.
 //
 // AddSites, AddApps, RemoveSites and RemoveApps report whether the block was
 // active when the edit was saved, so the caller knows to refresh enforcement.
@@ -383,19 +382,20 @@ func (d *DB) AddApps(blockName string, processNames []string) (added int, existi
 	return d.addRules(blockName, processNames, appRules)
 }
 
-// ruleKind holds what the edits need to know about sites or apps.
+// ruleKind holds what the edits need to know about sites or apps. name labels
+// the values in errors.
 type ruleKind struct {
 	name      string
-	normalize func([]string) ([]string, error)
+	normalize func(string) string
 	// insert skips a value the block already has.
 	insert, remove string
 }
 
 var (
-	siteRules = ruleKind{"domain", rules.Domains,
+	siteRules = ruleKind{"domain", rules.NormalizeDomain,
 		"INSERT INTO sites (block_id, domain) VALUES (?, ?) ON CONFLICT (block_id, domain) DO NOTHING",
 		"DELETE FROM sites WHERE block_id = ? AND domain = ?"}
-	appRules = ruleKind{"process name", rules.ProcessNames,
+	appRules = ruleKind{"process name", rules.NormalizeProcessName,
 		"INSERT INTO apps (block_id, process_name) VALUES (?, ?) ON CONFLICT (block_id, process_name) DO NOTHING",
 		"DELETE FROM apps WHERE block_id = ? AND process_name = ?"}
 )
@@ -403,7 +403,7 @@ var (
 // addRules inserts each normalized value in one transaction and returns how
 // many it added and which the block already had.
 func (d *DB) addRules(blockName string, values []string, kind ruleKind) (added int, existing []string, active bool, err error) {
-	values, err = kind.normalize(values)
+	values, err = normalizeAll(values, kind.name, kind.normalize)
 	if err != nil {
 		return 0, nil, false, err
 	}
@@ -445,6 +445,26 @@ func (d *DB) addRules(blockName string, values []string, kind ruleKind) (added i
 	return len(values) - len(existing), existing, active, nil
 }
 
+// normalizeAll applies normalize to each value and drops repeats, so a value
+// given twice is added or removed once. It rejects a value that is blank after
+// normalization, such as "https://", because no enforcement layer could block
+// it. The error quotes that value as given.
+func normalizeAll(values []string, kind string, normalize func(string) string) ([]string, error) {
+	normalized := make([]string, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		n := normalize(value)
+		if n == "" {
+			return nil, fmt.Errorf("invalid %s %q: it names nothing to block", kind, value)
+		}
+		if !seen[n] {
+			seen[n] = true
+			normalized = append(normalized, n)
+		}
+	}
+	return normalized, nil
+}
+
 // rowsChanged returns how many rows the statement whose result it receives
 // changed.
 func rowsChanged(result sql.Result, err error) (int64, error) {
@@ -469,7 +489,7 @@ func (d *DB) RemoveApps(blockName string, processNames []string) (active bool, e
 // removeRules deletes each normalized value in one transaction and fails if a
 // value is not in the block.
 func (d *DB) removeRules(blockName string, values []string, kind ruleKind) (active bool, err error) {
-	values, err = kind.normalize(values)
+	values, err = normalizeAll(values, kind.name, kind.normalize)
 	if err != nil {
 		return false, err
 	}
