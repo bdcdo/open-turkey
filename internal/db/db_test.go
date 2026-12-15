@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -373,15 +374,97 @@ func TestListBlocksStatusesAndActiveEnforcement(t *testing.T) {
 	}
 }
 
+// openMigrated saves a database at path, runs setup on it, closes it and opens
+// it again, so OpenDB migrates what setup saved. setup sets user_version to the
+// version under test.
+func openMigrated(t *testing.T, setup string) (d *DB, path string) {
+	t.Helper()
+	path = filepath.Join(t.TempDir(), "old.db")
+	d, err := OpenDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.conn.Exec(setup); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d, err = OpenDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	return d, path
+}
+
+// checkReopenOnlyReads opens the migrated database at path again while d
+// holds the write lock. The second open finds the current version and only
+// reads, so it succeeds and check sees the same state.
+func checkReopenOnlyReads(t *testing.T, d *DB, path string, check func(*testing.T, *DB)) {
+	t.Helper()
+	holdWriteLock(t, d)
+	again, err := openDB(path, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("reopening the migrated database: %v", err)
+	}
+	defer again.Close()
+	check(t, again)
+}
+
+// checkMigratedBlocks checks each block's sites, apps, activation and lock,
+// the domains that the active blocks enforce and that the database is at
+// schemaVersion.
+func checkMigratedBlocks(t *testing.T, d *DB, want map[string]*BlockDetail, wantDomains []string) {
+	t.Helper()
+	for name, w := range want {
+		detail, err := d.GetBlock(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(detail.Sites, w.Sites) || !slices.Equal(detail.Apps, w.Apps) ||
+			detail.Active != w.Active || detail.ActivationID != w.ActivationID ||
+			detail.Locked != w.Locked || detail.LockChars != w.LockChars {
+			t.Errorf("block %q = %+v, want %+v", name, detail, w)
+		}
+	}
+	_, domains, _, err := d.GetActiveEnforcement()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(domains, wantDomains) {
+		t.Errorf("enforcing %q, want %q", domains, wantDomains)
+	}
+	version, err := userVersion(d.conn.QueryRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if version != schemaVersion {
+		t.Errorf("user_version = %d, want %d", version, schemaVersion)
+	}
+}
+
+// checkRejectsRepeats checks that the unique indexes reject each insert of a
+// repeated row, even from a writer that does not go through the edits.
+func checkRejectsRepeats(t *testing.T, d *DB, inserts ...string) {
+	t.Helper()
+	for _, insert := range inserts {
+		if _, err := d.conn.Exec(insert); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+			t.Errorf("%s returned %v, want a UNIQUE constraint error", insert, err)
+		}
+	}
+}
+
 // TestOpenDBMigratesLegacyRules opens databases saved by older versions, with
 // user_version 0: one from before the unique indexes and one that already has
 // them. Both hold sites and apps in other spellings of the same value, blank
-// ones and sites that name no host, in a locked active block and in an
-// inactive one. OpenDB saves each value in its normalized form, deletes the
-// ones that name nothing to block and keeps the oldest row of each repeated
-// value. It leaves the activation and its lock as they were, so the locked
-// block blocks exactly what the enforcement layers blocked before. Opening the
-// migrated database again neither changes it nor waits for the write lock.
+// ones and sites that name no host, such as a value with a newline, in a
+// locked active block and in an inactive one. OpenDB saves each value in its
+// normalized form, deletes the ones that name nothing to block and keeps the
+// oldest row of each repeated value. It leaves the activation and its lock as
+// they were, so the locked block blocks exactly what the enforcement layers
+// block with the current rules. Opening the migrated database again neither
+// changes it nor waits for the write lock.
 func TestOpenDBMigratesLegacyRules(t *testing.T) {
 	for _, layout := range []struct{ name, sql string }{
 		{"before the unique indexes", `
@@ -398,57 +481,25 @@ func TestOpenDBMigratesLegacyRules(t *testing.T) {
 		`},
 	} {
 		t.Run(layout.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "old.db")
-			d, err := OpenDB(path)
-			if err != nil {
-				t.Fatal(err)
-			}
 			// Site 101 is the oldest spelling of a.com in the locked block, so
 			// it is the row that stays. The first layout also repeats values
 			// exactly, which only a database without the unique indexes holds.
-			if _, err := d.conn.Exec(`PRAGMA user_version = 0;` + layout.sql + `
+			d, path := openMigrated(t, `PRAGMA user_version = 0;`+layout.sql+`
 				INSERT INTO sites (id, block_id, domain) VALUES
 					(101, 1, 'HTTPS://A.com/'), (102, 1, 'a.com'), (103, 1, 'https://B.com:443/x'),
 					(104, 1, ''), (105, 1, 'https://'), (106, 1, 'C.com..'), (107, 1, 'b.com'),
-					(201, 2, 'https://a.com'), (202, 2, 'c.com'), (203, 2, '  '), (204, 2, '/');
+					(108, 1, 'a.com?ref=x'), (109, 1, 'a.com' || char(10) || '6.6.6.6 bank.com'),
+					(201, 2, 'https://a.com'), (202, 2, 'c.com'), (203, 2, '  '), (204, 2, '/'), (205, 2, '.c.com#x');
 				INSERT INTO apps (block_id, process_name) VALUES
 					(1, 'Éditeur'), (1, 'éditeur'), (1, ' Discord' || char(9)), (1, ''),
 					(2, 'Steam'), (2, '  ');
 				INSERT INTO active_blocks (id, block_id, locked, lock_chars) VALUES (7, 1, 1, 300);
-			`); err != nil {
-				t.Fatal(err)
-			}
-			if err := d.Close(); err != nil {
-				t.Fatal(err)
-			}
-
-			holder, err := OpenDB(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { holder.Close() })
-			checkMigratedRules(t, holder)
-
-			// The unique indexes reject a repeated row even from a writer that
-			// does not go through AddSites or AddApps.
-			for _, insert := range []string{
+			`)
+			checkMigratedRules(t, d)
+			checkRejectsRepeats(t, d,
 				"INSERT INTO sites (block_id, domain) VALUES (1, 'a.com')",
-				"INSERT INTO apps (block_id, process_name) VALUES (2, 'steam')",
-			} {
-				if _, err := holder.conn.Exec(insert); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
-					t.Errorf("%s returned %v, want a UNIQUE constraint error", insert, err)
-				}
-			}
-
-			// A second open finds the current version and only reads, so it
-			// succeeds while another connection holds the write lock.
-			holdWriteLock(t, holder)
-			again, err := openDB(path, 100*time.Millisecond)
-			if err != nil {
-				t.Fatalf("reopening the migrated database: %v", err)
-			}
-			defer again.Close()
-			checkMigratedRules(t, again)
+				"INSERT INTO apps (block_id, process_name) VALUES (2, 'steam')")
+			checkReopenOnlyReads(t, d, path, checkMigratedRules)
 		})
 	}
 }
@@ -457,31 +508,17 @@ func TestOpenDBMigratesLegacyRules(t *testing.T) {
 // migrated.
 func checkMigratedRules(t *testing.T, d *DB) {
 	t.Helper()
-	want := map[string]*BlockDetail{
+	checkMigratedBlocks(t, d, map[string]*BlockDetail{
 		"locked": {Sites: []string{"a.com", "b.com", "c.com"}, Apps: []string{"discord", "éditeur"}, Active: true, ActivationID: 7, Locked: true, LockChars: 300},
 		"open":   {Sites: []string{"a.com", "c.com"}, Apps: []string{"steam"}},
-	}
-	for name, w := range want {
-		detail, err := d.GetBlock(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(detail.Sites, w.Sites) || !reflect.DeepEqual(detail.Apps, w.Apps) ||
-			detail.Active != w.Active || detail.ActivationID != w.ActivationID ||
-			detail.Locked != w.Locked || detail.LockChars != w.LockChars {
-			t.Errorf("block %q = %+v, want %+v", name, detail, w)
-		}
-	}
+	}, []string{"a.com", "b.com", "c.com"})
 
-	// These are the lists the layers derived from the old values, normalizing
-	// them and skipping the blank ones, so the migration changes nothing that
-	// is enforced.
-	_, domains, apps, err := d.GetActiveEnforcement()
+	_, _, apps, err := d.GetActiveEnforcement()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(domains, []string{"a.com", "b.com", "c.com"}) || !reflect.DeepEqual(apps, []string{"discord", "éditeur"}) {
-		t.Errorf("enforcing %v and %v", domains, apps)
+	if !slices.Equal(apps, []string{"discord", "éditeur"}) {
+		t.Errorf("enforcing apps %q", apps)
 	}
 
 	var oldest int
@@ -494,18 +531,59 @@ func checkMigratedRules(t *testing.T, d *DB) {
 	`).Scan(&oldest, &indexes); err != nil {
 		t.Fatal(err)
 	}
-	version, err := userVersion(d.conn.QueryRow)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if oldest != 101 {
 		t.Errorf("kept site %d for a.com, want the oldest, 101", oldest)
 	}
-	if version != schemaVersion {
-		t.Errorf("user_version = %d, want %d", version, schemaVersion)
-	}
 	if want := "idx_apps_block_process idx_sites_block_domain"; indexes != want {
 		t.Errorf("indexes %q, want %q", indexes, want)
+	}
+}
+
+// TestOpenDBMigratesVersion1Sites opens a database saved at version 1, whose
+// sites are normalized with the older rules.NormalizeDomain: some are repeats
+// of a host name with a query, a fragment, a leading dot or a wildcard, and
+// others are no host name at all, such as a value with a newline that would
+// add a line to /etc/hosts. OpenDB saves each one as a host name or deletes it
+// and keeps the oldest row of each repeated host. Every activation and lock
+// stays as it was, even in the block that the migration leaves without sites.
+// Opening the migrated database again neither changes it nor waits for the
+// write lock.
+func TestOpenDBMigratesVersion1Sites(t *testing.T) {
+	const injection = `'a.com' || char(10) || '6.6.6.6 bank.com'`
+	d, path := openMigrated(t, `
+		PRAGMA user_version = 1;
+		INSERT INTO blocks (id, name) VALUES (1, 'locked'), (2, 'open'), (3, 'emptied');
+		INSERT INTO sites (id, block_id, domain) VALUES
+			(101, 1, 'example.com'), (102, 1, 'example.com?ref=x'), (103, 1, 'example.com#x'),
+			(104, 1, '.example.com'), (105, 1, 'b.com?x'), (106, 1, `+injection+`),
+			(107, 1, '[::1]:80'), (108, 1, 'exa mple.com'), (109, 1, '*.c.com'),
+			(201, 2, '.d.com'), (202, 2, 'd.com#top'), (203, 2, 'x' || char(9) || 'y.com'),
+			(301, 3, `+injection+`);
+		INSERT INTO apps (block_id, process_name) VALUES (1, 'discord'), (2, 'steam');
+		INSERT INTO active_blocks (id, block_id, locked, lock_chars) VALUES (7, 1, 1, 300), (9, 3, 1, 50);
+	`)
+	checkMigratedVersion1Sites(t, d)
+	checkRejectsRepeats(t, d, "INSERT INTO sites (block_id, domain) VALUES (1, 'example.com')")
+	checkReopenOnlyReads(t, d, path, checkMigratedVersion1Sites)
+}
+
+// checkMigratedVersion1Sites checks the database that
+// TestOpenDBMigratesVersion1Sites migrated.
+func checkMigratedVersion1Sites(t *testing.T, d *DB) {
+	t.Helper()
+	checkMigratedBlocks(t, d, map[string]*BlockDetail{
+		"locked":  {Sites: []string{"b.com", "c.com", "example.com"}, Apps: []string{"discord"}, Active: true, ActivationID: 7, Locked: true, LockChars: 300},
+		"open":    {Sites: []string{"d.com"}, Apps: []string{"steam"}},
+		"emptied": {Active: true, ActivationID: 9, Locked: true, LockChars: 50},
+	}, []string{"b.com", "c.com", "example.com"})
+
+	// The oldest row of each repeated host stays.
+	var kept string
+	if err := d.conn.QueryRow(`SELECT group_concat(id, ' ') FROM (SELECT id FROM sites ORDER BY id)`).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept != "101 105 109 201" {
+		t.Errorf("kept sites %s, want 101 105 109 201", kept)
 	}
 }
 
@@ -542,6 +620,11 @@ func TestEditsSaveNormalizedValues(t *testing.T) {
 		run   func() error
 	}{
 		{"https://", func() error { _, _, _, err := d.AddSites(name, []string{"d.com", "https://"}); return err }},
+		{"a.com\n6.6.6.6 bank.com", func() error {
+			_, _, _, err := d.AddSites(name, []string{"d.com", "a.com\n6.6.6.6 bank.com"})
+			return err
+		}},
+		{"[::1]:80", func() error { _, err := d.RemoveSites(name, []string{"a.com", "[::1]:80"}); return err }},
 		{"/", func() error { _, err := d.RemoveSites(name, []string{"a.com", "/"}); return err }},
 		{" ", func() error { _, _, _, err := d.AddApps(name, []string{"steam", " "}); return err }},
 		{"", func() error { _, err := d.RemoveApps(name, []string{"discord", ""}); return err }},

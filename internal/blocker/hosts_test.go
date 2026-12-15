@@ -94,6 +94,47 @@ func TestHostsApplyCheckRemove(t *testing.T) {
 	}
 }
 
+// TestApplyHostsWritesOnlyHostNames passes ApplyHosts values that are not host
+// names, as a database saved by an older version could hold. A value with a
+// newline would otherwise add its own line, here mapping bank.com to an
+// address of the attacker's choice for every user of the machine. ApplyHosts
+// writes the host name each value holds and skips the others.
+func TestApplyHostsWritesOnlyHostNames(t *testing.T) {
+	path := useTempHostsFile(t, "127.0.0.1 localhost\n")
+	domains := []string{
+		"a.com\n6.6.6.6 bank.com",
+		"b.com\r\n6.6.6.6 bank.com",
+		"c.com 6.6.6.6",
+		"example.com?ref=x",
+		"e.com#x",
+		".d.com",
+		"http://[::1]:80/",
+	}
+	if err := ApplyHosts(domains); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `127.0.0.1 localhost
+# BEGIN OPEN-TURKEY
+0.0.0.0 example.com
+0.0.0.0 www.example.com
+0.0.0.0 e.com
+0.0.0.0 www.e.com
+0.0.0.0 d.com
+0.0.0.0 www.d.com
+# END OPEN-TURKEY
+`
+	if string(data) != want {
+		t.Fatalf("hosts file =\n%s\nwant\n%s", data, want)
+	}
+	if !IsHostsApplied(domains) {
+		t.Fatal("IsHostsApplied returned false for the domains just applied")
+	}
+}
+
 func BenchmarkIsHostsApplied500Domains(b *testing.B) {
 	path := filepath.Join(b.TempDir(), "hosts")
 	if err := os.WriteFile(path, []byte("127.0.0.1 localhost\n"), 0644); err != nil {

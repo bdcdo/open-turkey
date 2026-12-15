@@ -34,7 +34,15 @@ Run `CGO_ENABLED=0 go build ./...` to build all packages and
 - `internal/rules` defines the stored form of a site (`NormalizeDomain`) and of
   an app (`NormalizeProcessName`). The database saves values in this form, and
   every enforcement layer applies the same function again, so both functions
-  must stay idempotent (`FuzzNormalizeIsIdempotent`).
+  must stay idempotent (`FuzzNormalizeIsIdempotent`). The stored form of a site
+  is a valid host name or `""`: labels of 1 to 63 bytes with letters, digits,
+  `-` and `_`, separated by dots, 253 bytes in all. Letters and digits may be
+  Unicode (only ASCII names have their length checked), and an IPv4 address
+  counts; an IPv6 address does not. Leading dots and `*.` wildcards are
+  stripped, and a query or fragment is cut like a path. `/etc/hosts` gets one
+  line per value, written as root, so a value with a newline or a space would
+  add lines to it (`TestApplyHostsWritesOnlyHostNames`; the fuzz test also
+  checks that the output is a host name).
 - The `db` edits (`AddSites`, `AddApps`, `RemoveSites`, `RemoveApps`)
   normalize their values with the `rules` functions, drop repeats and reject a
   value that is empty after normalization, such as `https://`, with an error
@@ -81,7 +89,7 @@ The CLI and the daemon open the same file from separate processes. Keep each ite
   `idx_sites_block_domain` and `idx_apps_block_process` enforce it for every
   writer and serve the lookups by `block_id`.
 - [x] `OpenDB` migrates an older database in one transaction and records it in
-  `PRAGMA user_version` (`schemaVersion`, now 1). Opening a database at that
+  `PRAGMA user_version` (`schemaVersion`). Opening a database at that
   version only reads, without waiting for the write lock. Version 1 normalizes
   every site and app with the `rules` functions in Go, in every block, locked
   or not. It deletes values that name nothing to block and repeated rows,
@@ -92,6 +100,14 @@ The CLI and the daemon open the same file from separate processes. Keep each ite
   migration never changes an activation or its lock, even if it leaves a block
   empty. A schema change adds a version and a test with a database saved at
   the previous one.
+- [x] Version 2 (`schemaVersion`, now 2) keeps only host names as sites. The
+  migration is the same for every older version: it normalizes every site and
+  app again with the current `rules` functions, so a database at version 0 or
+  1 reaches version 2 in one pass, and a version that only changes those
+  functions needs no new migration code. At version 1 it deletes the sites
+  that become `""` and the repeats, keeping the oldest, and, as always, never
+  changes an activation or its lock, even if it leaves a block empty
+  (`TestOpenDBMigratesVersion1Sites`).
 
 Known limit:
 
