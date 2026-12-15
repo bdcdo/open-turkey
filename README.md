@@ -114,6 +114,8 @@ Unlock a locked block (this also **deactivates** it):
 open-turkey unlock social-media
 ```
 
+A wrong answer keeps the block active and locked and exits with status 1. If another terminal stops and starts the block again while you type, the old challenge no longer deactivates it, and the new activation, with its own lock, stays in effect.
+
 ### 3) Editing a block's lists
 
 Remove a domain from a block:
