@@ -30,6 +30,10 @@ Run `CGO_ENABLED=0 go build ./...` to build all packages and
   `/var/lib/open-turkey/open-turkey.db`.
 - The typing challenge in `internal/lock/` discourages impulsive deactivation.
   A block started with `--lock` must be unlocked before it can be edited or stopped.
+  Its length must be from `MinLockChars` (1) to `MaxLockChars` (4000), below the
+  4,095-character line limit of a Linux terminal. `ActivateBlock` rejects
+  other values before saving. For lengths saved by older versions, `unlock` uses
+  `lock.UsableLength` and keeps the block locked until the challenge succeeds.
 
 ## System installation
 

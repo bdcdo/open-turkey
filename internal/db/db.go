@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/brunodcdo/open-turkey/internal/lock"
+
 	// Import the pure Go SQLite driver for its side effect. The blank identifier
 	// is the conventional way to let a package register its SQL driver without
 	// calling its functions directly.
@@ -477,8 +479,16 @@ func (d *DB) RemoveBlock(name string) error {
 // ActivateBlock marks a block as active so the daemon enforces its site and app
 // rules. When locked is true, stopping the block requires an unlock challenge.
 // The lockChars parameter determines how many random characters to type. A
-// longer challenge makes deactivation more deliberate.
+// longer challenge makes deactivation more deliberate. For a locked block it
+// must be within the limits of the lock package, so an invalid length never
+// reaches the database.
 func (d *DB) ActivateBlock(name string, locked bool, lockChars int) error {
+	if locked {
+		if err := lock.ValidateLength(lockChars); err != nil {
+			return fmt.Errorf("could not lock block '%s': %w", name, err)
+		}
+	}
+
 	blockID, err := d.getBlockID(name)
 	if err != nil {
 		return err
