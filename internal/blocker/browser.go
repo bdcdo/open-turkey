@@ -50,15 +50,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"syscall"
+
+	"github.com/brunodcdo/open-turkey/internal/rules"
 )
 
 // Chromium-based browser policy paths. Each browser has a managed directory
@@ -236,7 +236,7 @@ func firefoxPatterns(domains []string) []string {
 	set := make(map[string]bool)
 
 	for _, domain := range domains {
-		host := NormalizeDomain(domain)
+		host := rules.NormalizeDomain(domain)
 		if host == "" {
 			continue
 		}
@@ -272,7 +272,7 @@ func chromiumFilters(domains []string) []string {
 	set := make(map[string]bool)
 
 	for _, domain := range domains {
-		host := NormalizeDomain(domain)
+		host := rules.NormalizeDomain(domain)
 		if host == "" {
 			continue
 		}
@@ -290,49 +290,6 @@ func chromiumFilters(domains []string) []string {
 	}
 	sort.Strings(filters)
 	return filters
-}
-
-// urlScheme matches a lowercase input that starts with a URL scheme and "://",
-// such as "https://".
-var urlScheme = regexp.MustCompile(`^[a-z][a-z0-9+.-]*://`)
-
-// NormalizeDomain extracts a lowercase host from a domain or URL. It returns ""
-// when the input names no host, for example "https://", "/", a URL that does
-// not parse or blank input.
-func NormalizeDomain(input string) string {
-	s := strings.TrimSpace(strings.ToLower(input))
-	if s == "" {
-		return ""
-	}
-
-	// Extract the host from a full URL. A URL without a host, such as
-	// "https://", or one that does not parse, such as "https://exa mple.com",
-	// names nothing to block. A "://" later in the input, as in
-	// "example.com/?next=https://x.com", does not start a URL.
-	if urlScheme.MatchString(s) {
-		u, err := url.Parse(s)
-		if err != nil || u.Host == "" {
-			return ""
-		}
-		s = u.Host
-	}
-
-	// Strip any path, for example in "example.com/foo".
-	if i := strings.IndexByte(s, '/'); i >= 0 {
-		s = s[:i]
-	}
-
-	// Strip a port such as the one in "example.com:443".
-	if i := strings.LastIndexByte(s, ':'); i >= 0 && !strings.Contains(s, "]") {
-		s = s[:i]
-	}
-
-	s = strings.TrimSpace(strings.TrimSuffix(s, "."))
-	if s == "" {
-		return ""
-	}
-
-	return s
 }
 
 // Firefox policy management

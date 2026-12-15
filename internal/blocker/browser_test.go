@@ -5,44 +5,6 @@ import (
 	"testing"
 )
 
-// TestNormalizeDomain checks the canonical host used to generate blocking
-// patterns from different inputs. These tests need no I/O or root privileges.
-// All supported browsers, including Brave, use the same normalization.
-func TestNormalizeDomain(t *testing.T) {
-	cases := []struct {
-		name  string
-		input string
-		want  string
-	}{
-		{"plain domain", "facebook.com", "facebook.com"},
-		{"convert uppercase to lowercase", "Facebook.COM", "facebook.com"},
-		{"trim surrounding whitespace", "  facebook.com  ", "facebook.com"},
-		{"extract host from full URL", "https://www.facebook.com/feed", "www.facebook.com"},
-		{"discard path without a scheme", "example.com/foo/bar", "example.com"},
-		{"strip port", "example.com:443", "example.com"},
-		{"extract host without port from URL", "https://example.com:8080/x", "example.com"},
-		{"strip trailing dot", "example.com.", "example.com"},
-		{"empty string", "", ""},
-		{"whitespace only", "   ", ""},
-		{"URL without host", "https://", ""},
-		{"URL with only a path", "https:///feed", ""},
-		{"path only", "/", ""},
-		{"URL that does not parse", "https://exa mple.com", ""},
-		{"URL with an invalid port", "https://example.com:abc", ""},
-		{"URL in the query of a domain", "youtube.com/redirect?q=https://x.com", "youtube.com"},
-		{"URL in the query after a port", "example.com:443/?next=https://x.com", "example.com"},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got := NormalizeDomain(c.input)
-			if got != c.want {
-				t.Errorf("NormalizeDomain(%q) = %q, want %q", c.input, got, c.want)
-			}
-		})
-	}
-}
-
 // TestFirefoxPatterns checks WebsiteFilter match patterns (*://.../*). Each
 // domain produces an exact pattern and a subdomain wildcard. The test covers
 // stripping www. from the wildcard base, deduplication and sorting.

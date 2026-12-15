@@ -43,8 +43,9 @@ import (
 	"bytes"
 	"io"
 	"os"
-	"strings"
 	"syscall"
+
+	"github.com/brunodcdo/open-turkey/internal/rules"
 )
 
 // Package-level hooks let tests exercise /proc scanning against a temporary
@@ -114,13 +115,6 @@ func KillBlocked(processNames []string) (int, error) {
 	return killed, nil
 }
 
-// NormalizeProcessName returns the form of a process name that blocking
-// compares: lowercase, without surrounding whitespace, which no process name
-// has. It returns "" for a blank name.
-func NormalizeProcessName(name string) string {
-	return strings.ToLower(strings.TrimSpace(name))
-}
-
 func normalizeProcessTargets(processNames []string) [][]byte {
 	if len(processNames) == 0 {
 		return nil
@@ -128,7 +122,7 @@ func normalizeProcessTargets(processNames []string) [][]byte {
 	seen := make(map[string]struct{}, len(processNames))
 	targets := make([][]byte, 0, len(processNames))
 	for _, name := range processNames {
-		lower := NormalizeProcessName(name)
+		lower := rules.NormalizeProcessName(name)
 		if lower == "" {
 			continue
 		}

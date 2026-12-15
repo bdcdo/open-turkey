@@ -21,9 +21,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/brunodcdo/open-turkey/internal/blocker"
 	"github.com/brunodcdo/open-turkey/internal/db"
 	"github.com/brunodcdo/open-turkey/internal/lock"
+	"github.com/brunodcdo/open-turkey/internal/rules"
 	"github.com/spf13/cobra"
 )
 
@@ -69,37 +69,6 @@ func editBlock(edit func(*db.DB) (active bool, err error)) error {
 		return refreshEnforcement(database)
 	}
 	return nil
-}
-
-// ruleArgs turns the site or app arguments of an edit into the values to
-// save or remove. It applies normalize to each argument and drops repeats, so
-// a value given twice is added or removed once. It rejects an argument that
-// is blank after normalization, such as "https://", because no enforcement
-// layer could block it. The error names that argument.
-func ruleArgs(args []string, kind string, normalize func(string) string) ([]string, error) {
-	values := make([]string, 0, len(args))
-	seen := make(map[string]bool, len(args))
-	for _, arg := range args {
-		value := normalize(arg)
-		if value == "" {
-			return nil, fmt.Errorf("invalid %s %q: it names nothing to block", kind, arg)
-		}
-		if !seen[value] {
-			seen[value] = true
-			values = append(values, value)
-		}
-	}
-	return values, nil
-}
-
-// siteArgs normalizes domains to the format the database stores.
-func siteArgs(args []string) ([]string, error) {
-	return ruleArgs(args, "domain", blocker.NormalizeDomain)
-}
-
-// appArgs normalizes process names to the form the process layer compares.
-func appArgs(args []string) ([]string, error) {
-	return ruleArgs(args, "process name", blocker.NormalizeProcessName)
 }
 
 // addRules saves values with add, then reports how many it saved and lists
@@ -178,7 +147,7 @@ var blockAddSiteCmd = &cobra.Command{
 		// The first argument names the block, and the slice args[1:] holds the
 		// domains.
 		name := args[0]
-		domains, err := siteArgs(args[1:])
+		domains, err := rules.Domains(args[1:])
 		if err != nil {
 			return err
 		}
@@ -198,7 +167,7 @@ var blockRemoveSiteCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 		// Normalize each domain to match the stored value.
-		domains, err := siteArgs(args[1:])
+		domains, err := rules.Domains(args[1:])
 		if err != nil {
 			return err
 		}
@@ -226,7 +195,7 @@ var blockAddAppCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 		// Process names to block, for example "discord" and "telegram".
-		processNames, err := appArgs(args[1:])
+		processNames, err := rules.ProcessNames(args[1:])
 		if err != nil {
 			return err
 		}
@@ -245,7 +214,7 @@ var blockRemoveAppCmd = &cobra.Command{
 	Args:  cobra.MinimumNArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-		processNames, err := appArgs(args[1:])
+		processNames, err := rules.ProcessNames(args[1:])
 		if err != nil {
 			return err
 		}
