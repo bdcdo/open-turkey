@@ -219,9 +219,11 @@ func openDB(dbPath string, busyTimeout time.Duration) (*DB, error) {
 // the transaction, in case another process migrated the file in between.
 //
 // Every enforcement layer normalizes each value again with the same rules
-// functions and skips a blank one, so the migration leaves every block, locked
-// or not, blocking the same sites and apps. It never changes an activation or
-// its lock, even when a block is left empty.
+// functions and skips a blank one, so with these functions every block, locked
+// or not, blocks the same sites and apps before and after the migration. Only
+// values that the older rules turned into hosts no layer could block, such as
+// "2001:db8:", are deleted. It never changes an activation or its lock, even
+// when a block is left empty.
 //
 // user_version is not a connection setting, which openDB passes in the
 // connection string. SQLite stores it in the file header, so setting it inside
@@ -393,7 +395,7 @@ var (
 	siteRules = ruleKind{"domain", rules.Domains,
 		"INSERT INTO sites (block_id, domain) VALUES (?, ?) ON CONFLICT (block_id, domain) DO NOTHING",
 		"DELETE FROM sites WHERE block_id = ? AND domain = ?"}
-	appRules = ruleKind{"process", rules.ProcessNames,
+	appRules = ruleKind{"process name", rules.ProcessNames,
 		"INSERT INTO apps (block_id, process_name) VALUES (?, ?) ON CONFLICT (block_id, process_name) DO NOTHING",
 		"DELETE FROM apps WHERE block_id = ? AND process_name = ?"}
 )

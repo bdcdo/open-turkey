@@ -87,7 +87,8 @@ The CLI and the daemon open the same file from separate processes. Keep each ite
   or not. It deletes values that name nothing to block and repeated rows,
   keeping the oldest, creates both unique indexes and drops the older
   `idx_sites_block_id` and `idx_apps_block_id`. The layers normalize values
-  the same way, so every block blocks the same things before and after. The
+  with the same functions, so every block blocks the same things before and
+  after. The
   migration never changes an activation or its lock, even if it leaves a block
   empty. A schema change adds a version and a test with a database saved at
   the previous one.
