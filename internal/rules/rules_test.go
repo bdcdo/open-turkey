@@ -19,7 +19,7 @@ var domainCases = []struct {
 	{"strip trailing dot", "example.com.", "example.com"},
 	{"strip every trailing dot", "example.com..", "example.com"},
 	{"strip a space before a trailing dot", "example.com .", "example.com"},
-	{"strip every colon", "example.com:80:90", "example.com"},
+	{"IPv6 address without brackets", "2001:db8::1", ""},
 	{"empty string", "", ""},
 	{"whitespace only", "   ", ""},
 	{"URL without host", "https://", ""},
@@ -33,6 +33,7 @@ var domainCases = []struct {
 	{"bracketed IPv6 address keeps its port", "http://[::1]:80/", "[::1]:80"},
 	{"escaped capital in the host of a URL", "https://%C3%89.com/", "é.com"},
 	{"escape of an invalid byte in the host of a URL", "a://%80", "\uFFFD"},
+	{"escaped space before the host of a URL", "https://%C2%A0a.com", "a.com"},
 }
 
 func TestNormalizeDomain(t *testing.T) {

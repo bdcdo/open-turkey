@@ -30,14 +30,14 @@ func NormalizeDomain(input string) string {
 	// "https://", or one that does not parse, such as "https://exa mple.com",
 	// names nothing to block. A "://" later in the input, as in
 	// "example.com/?next=https://x.com", does not start a URL. url.Parse
-	// decodes escapes such as "%C3%89" ("É") in the host, so the host is
-	// lowercased again.
+	// decodes escapes such as "%C3%89" ("É") or "%C2%A0" (a no-break space)
+	// in the host, so the host is lowercased and trimmed again.
 	if urlScheme.MatchString(s) {
 		u, err := url.Parse(s)
 		if err != nil || u.Host == "" {
 			return ""
 		}
-		s = strings.ToLower(u.Host)
+		s = strings.TrimSpace(strings.ToLower(u.Host))
 	}
 
 	// Strip any path, for example in "example.com/foo".
@@ -46,9 +46,16 @@ func NormalizeDomain(input string) string {
 	}
 
 	// Strip a port such as the one in "example.com:443". Cutting at the first
-	// colon leaves none behind, so a second pass changes nothing.
-	if i := strings.IndexByte(s, ':'); i >= 0 && !strings.Contains(s, "]") {
-		s = s[:i]
+	// colon leaves none behind, so a second pass changes nothing. An IPv6
+	// address without brackets, such as "2001:db8::1", has several colons and
+	// names no host that a layer can block.
+	if !strings.Contains(s, "]") {
+		if strings.Count(s, ":") > 1 {
+			return ""
+		}
+		if i := strings.IndexByte(s, ':'); i >= 0 {
+			s = s[:i]
+		}
 	}
 
 	// Strip every trailing dot and space, as in "example.com." or
