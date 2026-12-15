@@ -43,11 +43,21 @@ func readPolicy(t *testing.T) map[string]interface{} {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var root map[string]interface{}
-	if err := json.Unmarshal(content, &root); err != nil {
-		t.Fatalf("invalid JSON written: %v\n%s", err, content)
+	return decode(t, string(content))
+}
+
+func mustApply(t *testing.T, patterns []string) {
+	t.Helper()
+	if err := applyFirefoxPolicy(patterns); err != nil {
+		t.Fatal(err)
 	}
-	return root
+}
+
+func mustRemove(t *testing.T) {
+	t.Helper()
+	if err := removeFirefoxPolicy(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // decode parses a JSON literal used as an expected value.
@@ -107,17 +117,13 @@ const thirdParty = `{
 func TestFirefoxFreshApplyAndRemoveLeaveNoTrace(t *testing.T) {
 	path := useTempFirefoxPaths(t)
 
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 	assertPolicy(t, `{"policies":{"WebsiteFilter":{"Block":["*://*.facebook.com/*","*://facebook.com/*"]}}}`)
 	if !checkFirefoxPolicy(facebook) {
 		t.Error("check should pass after apply")
 	}
 
-	if err := removeFirefoxPolicy(); err != nil {
-		t.Fatal(err)
-	}
+	mustRemove(t)
 	assertNoFile(t, path)
 	assertNoFile(t, firefoxStatePath)
 }
@@ -126,9 +132,7 @@ func TestFirefoxPreservesThirdPartyPolicies(t *testing.T) {
 	useTempFirefoxPaths(t)
 	writePolicy(t, thirdParty)
 
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 	if !checkFirefoxPolicy(facebook) {
 		t.Error("check should accept entries from other sources")
 	}
@@ -141,9 +145,7 @@ func TestFirefoxPreservesThirdPartyPolicies(t *testing.T) {
 		t.Errorf("other values changed:\n%s", content)
 	}
 
-	if err := removeFirefoxPolicy(); err != nil {
-		t.Fatal(err)
-	}
+	mustRemove(t)
 	assertPolicy(t, thirdParty)
 	assertNoFile(t, firefoxStatePath)
 }
@@ -153,25 +155,19 @@ func TestFirefoxKeepsCoincidingThirdPartyEntry(t *testing.T) {
 	original := `{"policies":{"WebsiteFilter":{"Block":["*://facebook.com/*"]}}}`
 	writePolicy(t, original)
 
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 	// The existing entry is not duplicated.
 	if got := blockList(t); !reflect.DeepEqual(got, facebook) {
 		t.Errorf("Block = %v, want %v", got, facebook)
 	}
 
-	if err := removeFirefoxPolicy(); err != nil {
-		t.Fatal(err)
-	}
+	mustRemove(t)
 	assertPolicy(t, original)
 }
 
 func TestFirefoxRemovesOnlyOneCopyOfDuplicatedEntry(t *testing.T) {
 	useTempFirefoxPaths(t)
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 
 	// Someone else adds their own copy of an Open Turkey entry and an
 	// exception after the block started.
@@ -186,9 +182,7 @@ func TestFirefoxRemovesOnlyOneCopyOfDuplicatedEntry(t *testing.T) {
 		t.Error("check should accept external additions")
 	}
 
-	if err := removeFirefoxPolicy(); err != nil {
-		t.Fatal(err)
-	}
+	mustRemove(t)
 	// Open Turkey created WebsiteFilter, but it still holds other entries.
 	assertPolicy(t, `{"policies":{"WebsiteFilter":{"Block":["*://facebook.com/*"],"Exceptions":["*://facebook.com/help/*"]}}}`)
 }
@@ -196,15 +190,11 @@ func TestFirefoxRemovesOnlyOneCopyOfDuplicatedEntry(t *testing.T) {
 func TestFirefoxIdempotentApply(t *testing.T) {
 	useTempFirefoxPaths(t)
 	writePolicy(t, thirdParty)
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 	first, _ := os.ReadFile(firefoxPolicyPath)
 	firstState, _ := os.ReadFile(firefoxStatePath)
 
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 	second, _ := os.ReadFile(firefoxPolicyPath)
 	secondState, _ := os.ReadFile(firefoxStatePath)
 	if string(first) != string(second) || string(firstState) != string(secondState) {
@@ -216,15 +206,11 @@ func TestFirefoxPartialAndLastBlockRemoval(t *testing.T) {
 	useTempFirefoxPaths(t)
 	writePolicy(t, thirdParty)
 
-	if err := applyFirefoxPolicy(both); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, both)
 
 	// Stopping the block with reddit.com leaves facebook.com active. A new
 	// call reads the record from disk, as after a daemon restart.
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 	want := []string{"*://*.casino.example/*", "*://*.facebook.com/*", "*://facebook.com/*"}
 	if got := blockList(t); !reflect.DeepEqual(got, want) {
 		t.Errorf("Block = %v, want %v", got, want)
@@ -237,17 +223,13 @@ func TestFirefoxPartialAndLastBlockRemoval(t *testing.T) {
 	}
 
 	// Stopping the last block restores the original file.
-	if err := removeFirefoxPolicy(); err != nil {
-		t.Fatal(err)
-	}
+	mustRemove(t)
 	assertPolicy(t, thirdParty)
 }
 
 func TestFirefoxCheckDetectsStaleRecord(t *testing.T) {
 	useTempFirefoxPaths(t)
-	if err := applyFirefoxPolicy(both); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, both)
 	if checkFirefoxPolicy(facebook) {
 		t.Error("check should fail while reddit.com entries are still recorded")
 	}
@@ -255,24 +237,18 @@ func TestFirefoxCheckDetectsStaleRecord(t *testing.T) {
 
 func TestFirefoxRestoresEntryRemovedByHand(t *testing.T) {
 	useTempFirefoxPaths(t)
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 	writePolicy(t, `{"policies":{"WebsiteFilter":{"Block":["*://facebook.com/*"]},"DisableTelemetry":true}}`)
 	if checkFirefoxPolicy(facebook) {
 		t.Error("check should fail when an entry is missing")
 	}
 
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 	if !checkFirefoxPolicy(facebook) {
 		t.Error("apply should restore the missing entry")
 	}
 
-	if err := removeFirefoxPolicy(); err != nil {
-		t.Fatal(err)
-	}
+	mustRemove(t)
 	// The file Open Turkey created still holds another policy.
 	assertPolicy(t, `{"policies":{"DisableTelemetry":true}}`)
 }
@@ -287,9 +263,7 @@ func TestFirefoxIdleRemoveLeavesUnrecordedRules(t *testing.T) {
 		`{not json`,
 	} {
 		writePolicy(t, content)
-		if err := removeFirefoxPolicy(); err != nil {
-			t.Fatal(err)
-		}
+		mustRemove(t)
 		if got, _ := os.ReadFile(path); string(got) != content {
 			t.Errorf("remove changed %s:\n%s", content, got)
 		}
@@ -301,15 +275,11 @@ func TestFirefoxLegacyEntriesAreNotAdopted(t *testing.T) {
 	legacy := `{"policies":{"WebsiteFilter":{"Block":["*://*.facebook.com/*","*://facebook.com/*"]}}}`
 	writePolicy(t, legacy)
 
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 	if !checkFirefoxPolicy(facebook) {
 		t.Error("check should pass")
 	}
-	if err := removeFirefoxPolicy(); err != nil {
-		t.Fatal(err)
-	}
+	mustRemove(t)
 	assertPolicy(t, legacy)
 }
 
@@ -345,9 +315,7 @@ func TestFirefoxRejectsInvalidOrUnreadableFiles(t *testing.T) {
 
 	t.Run("remove with a record", func(t *testing.T) {
 		path := useTempFirefoxPaths(t)
-		if err := applyFirefoxPolicy(facebook); err != nil {
-			t.Fatal(err)
-		}
+		mustApply(t, facebook)
 		writePolicy(t, `{"policies": {`)
 		if err := removeFirefoxPolicy(); err == nil {
 			t.Error("remove should fail")
@@ -388,9 +356,7 @@ func TestFirefoxKeepsFileModeAndSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
 		t.Errorf("the symbolic link should remain: %v", err)
 	}
@@ -406,24 +372,18 @@ func TestFirefoxKeepsFileModeAndSymlink(t *testing.T) {
 
 func TestFirefoxPrunesOnlyEmptyContainersItCreated(t *testing.T) {
 	useTempFirefoxPaths(t)
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
 
 	// An administrator adds an exception to the WebsiteFilter Open Turkey
 	// created. Stopping keeps it and the record of the file.
 	writePolicy(t, `{"policies":{"WebsiteFilter":{"Block":["*://*.facebook.com/*","*://facebook.com/*"],"Exceptions":["*://facebook.com/help/*"]}}}`)
-	if err := removeFirefoxPolicy(); err != nil {
-		t.Fatal(err)
-	}
+	mustRemove(t)
 	assertPolicy(t, `{"policies":{"WebsiteFilter":{"Exceptions":["*://facebook.com/help/*"]}}}`)
 
 	// Once the exception is gone, the empty containers Open Turkey created
 	// are removed, along with the file and the record.
 	writePolicy(t, `{"policies":{"WebsiteFilter":{}}}`)
-	if err := removeFirefoxPolicy(); err != nil {
-		t.Fatal(err)
-	}
+	mustRemove(t)
 	assertNoFile(t, firefoxPolicyPath)
 	assertNoFile(t, firefoxStatePath)
 }
@@ -433,12 +393,8 @@ func TestFirefoxKeepsEmptyContainersFromOthers(t *testing.T) {
 	original := `{"policies":{"WebsiteFilter":{"Block":[]}}}`
 	writePolicy(t, original)
 
-	if err := applyFirefoxPolicy(facebook); err != nil {
-		t.Fatal(err)
-	}
-	if err := removeFirefoxPolicy(); err != nil {
-		t.Fatal(err)
-	}
+	mustApply(t, facebook)
+	mustRemove(t)
 	assertPolicy(t, original)
 	assertNoFile(t, firefoxStatePath)
 }

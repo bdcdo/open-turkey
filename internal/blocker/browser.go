@@ -54,6 +54,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -383,7 +384,14 @@ type firefoxDoc struct {
 	root     map[string]interface{}
 	policies map[string]interface{}
 	filter   map[string]interface{}
-	block    []interface{}
+}
+
+// block returns WebsiteFilter.Block and whether the key exists.
+// readFirefoxPolicy has already checked that it is a list.
+func (d *firefoxDoc) block() ([]interface{}, bool) {
+	v, ok := d.filter["Block"]
+	list, _ := v.([]interface{})
+	return list, ok
 }
 
 // applyFirefoxPolicy makes Block contain every pattern and removes entries Open
@@ -428,11 +436,8 @@ func syncFirefoxPolicy(patterns []string) error {
 	}
 
 	// Step 1. Drop one occurrence of each recorded entry no longer wanted.
-	desired := make(map[string]bool, len(patterns))
-	for _, p := range patterns {
-		desired[p] = true
-	}
-	block := doc.block
+	desired := stringSet(patterns)
+	block, _ := doc.block()
 	var owned []string
 	for _, o := range state.Owned {
 		if desired[o] {
@@ -444,64 +449,48 @@ func syncFirefoxPolicy(patterns []string) error {
 
 	// Step 2. Add missing patterns. A pattern already present stays with
 	// whoever added it. A recorded entry removed by hand is added back.
-	present := make(map[string]bool, len(block))
-	for _, item := range block {
-		if s, ok := item.(string); ok {
-			present[s] = true
-		}
-	}
-	ownedSet := make(map[string]bool, len(owned))
-	for _, o := range owned {
-		ownedSet[o] = true
-	}
+	present := stringSet(extractStrings(block))
 	for _, p := range patterns {
 		if present[p] {
 			continue
 		}
 		block = append(block, p)
 		present[p] = true
-		if !ownedSet[p] {
+		if !slices.Contains(owned, p) {
 			owned = append(owned, p)
-			ownedSet[p] = true
 		}
 	}
 	sort.Strings(owned)
 
 	// Step 3. Store the list, then drop the empty containers Open Turkey
 	// created.
-	created := max(state.Created, doc.setBlock(block))
-	created = doc.prune(created)
-	next := firefoxState{Owned: owned, Created: created}
+	claimed := max(state.Created, doc.setBlock(block))
+	next := firefoxState{Owned: owned, Created: doc.prune(claimed)}
 
 	after, err := encodeJSON(doc.root)
 	if err != nil {
 		return err
 	}
-	if bytes.Equal(before, after) && reflect.DeepEqual(state, next) {
+	fileChanged := !bytes.Equal(before, after)
+	if !fileChanged && reflect.DeepEqual(state, next) {
 		return nil
 	}
 
-	// Step 4. Record the union first, so a failure after this point can only
-	// leave a claim on an entry that is absent from the file. Then write the
-	// file and the final record.
-	interim := firefoxState{Owned: union(state.Owned, owned), Created: max(state.Created, created)}
-	if err := writeFirefoxState(interim); err != nil {
-		return err
-	}
-	if !bytes.Equal(before, after) {
+	// Step 4. Before changing the file, record the union of old and new
+	// entries, so a failure can only leave a claim on an entry that is absent
+	// from the file. Then write the file and the final record.
+	if fileChanged {
+		interim := firefoxState{Owned: union(state.Owned, owned), Created: claimed}
+		if err := writeFirefoxState(interim); err != nil {
+			return err
+		}
 		if doc.root == nil {
-			if err := removePolicyFile(firefoxPolicyPath); err != nil {
-				return err
-			}
+			err = removePolicyFile(firefoxPolicyPath)
 		} else {
-			// Mode 0755 lets all users read and traverse the directories.
-			dir := filepath.Dir(firefoxPolicyPath)
-			if err := os.MkdirAll(dir, 0755); err != nil {
-				return fmt.Errorf("could not create directory %s: %w", dir, err)
-			}
-			if err := writeJSON(firefoxPolicyPath, doc.root); err != nil {
-				return err
-			}
+			err = writeFileAtomic(firefoxPolicyPath, after)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return writeFirefoxState(next)
@@ -520,22 +509,15 @@ func checkFirefoxPolicy(expectedPatterns []string) bool {
 		return false
 	}
 
-	expected := make(map[string]bool, len(expectedPatterns))
-	for _, p := range expectedPatterns {
-		expected[p] = true
-	}
+	expected := stringSet(expectedPatterns)
 	for _, o := range state.Owned {
 		if !expected[o] {
 			return false
 		}
 	}
 
-	present := make(map[string]bool, len(doc.block))
-	for _, item := range doc.block {
-		if s, ok := item.(string); ok {
-			present[s] = true
-		}
-	}
+	block, _ := doc.block()
+	present := stringSet(extractStrings(block))
 	for _, p := range expectedPatterns {
 		if !present[p] {
 			return false
@@ -585,7 +567,7 @@ func readFirefoxPolicy() (*firefoxDoc, error) {
 		return nil, err
 	}
 	if v, ok := doc.filter["Block"]; ok {
-		if doc.block, ok = v.([]interface{}); !ok {
+		if _, ok := v.([]interface{}); !ok {
 			return nil, fmt.Errorf("WebsiteFilter.Block in %s is not a list, leaving the file untouched", firefoxPolicyPath)
 		}
 	}
@@ -612,12 +594,9 @@ func (d *firefoxDoc) setBlock(block []interface{}) int {
 	if block == nil {
 		block = []interface{}{}
 	}
-	if d.filter != nil {
-		if _, ok := d.filter["Block"]; ok {
-			d.filter["Block"] = block
-			d.block = block
-			return levelNone
-		}
+	if _, ok := d.block(); ok {
+		d.filter["Block"] = block
+		return levelNone
 	}
 	if len(block) == 0 {
 		return levelNone
@@ -639,7 +618,6 @@ func (d *firefoxDoc) setBlock(block []interface{}) int {
 		created = max(created, levelWebsiteFilter)
 	}
 	d.filter["Block"] = block
-	d.block = block
 	return created
 }
 
@@ -647,9 +625,8 @@ func (d *firefoxDoc) setBlock(block []interface{}) int {
 // A nil root means the file should be deleted. It returns the level Open Turkey
 // still owns, which is levelNone once the outermost claimed container is gone.
 func (d *firefoxDoc) prune(created int) int {
-	if _, ok := d.filter["Block"]; ok && created >= levelBlock && len(d.block) == 0 {
+	if block, ok := d.block(); ok && created >= levelBlock && len(block) == 0 {
 		delete(d.filter, "Block")
-		d.block = nil
 	}
 	if d.filter != nil && created >= levelWebsiteFilter && len(d.filter) == 0 {
 		delete(d.policies, "WebsiteFilter")
@@ -663,14 +640,18 @@ func (d *firefoxDoc) prune(created int) int {
 		d.root = nil
 	}
 
-	_, hasBlock := d.filter["Block"]
-	exists := map[int]bool{
-		levelBlock:         hasBlock,
-		levelWebsiteFilter: d.filter != nil,
-		levelPolicies:      d.policies != nil,
-		levelFile:          d.root != nil,
+	var exists bool
+	switch created {
+	case levelBlock:
+		_, exists = d.block()
+	case levelWebsiteFilter:
+		exists = d.filter != nil
+	case levelPolicies:
+		exists = d.policies != nil
+	case levelFile:
+		exists = d.root != nil
 	}
-	if !exists[created] {
+	if !exists {
 		return levelNone
 	}
 	return created
@@ -720,28 +701,29 @@ func lockFirefoxState() (func(), error) {
 	return func() { f.Close() }, nil
 }
 
-// removeOne deletes the first occurrence of s from list.
+// removeOne returns list without the first occurrence of s, leaving list
+// itself unchanged.
 func removeOne(list []interface{}, s string) []interface{} {
-	for i, item := range list {
-		if item == s {
-			return append(list[:i:i], list[i+1:]...)
-		}
+	if i := slices.Index(list, interface{}(s)); i >= 0 {
+		return slices.Concat(list[:i], list[i+1:])
 	}
 	return list
 }
 
 // union returns the sorted distinct strings from both lists.
 func union(a, b []string) []string {
-	set := make(map[string]bool, len(a)+len(b))
-	for _, s := range append(append([]string{}, a...), b...) {
+	result := slices.Concat(a, b)
+	slices.Sort(result)
+	return slices.Compact(result)
+}
+
+// stringSet returns the members of list as a set.
+func stringSet(list []string) map[string]bool {
+	set := make(map[string]bool, len(list))
+	for _, s := range list {
 		set[s] = true
 	}
-	result := make([]string, 0, len(set))
-	for s := range set {
-		result = append(result, s)
-	}
-	sort.Strings(result)
-	return result
+	return set
 }
 
 // Chromium, Chrome and Brave policy management
@@ -755,16 +737,12 @@ func union(a, b []string) []string {
 //
 // Because open-turkey.json is a dedicated file, we can replace it without
 // merging other policies.
+//
+// writeJSON creates missing policy directories even if the browser is absent,
+// so the policy is already in place if the user installs it later.
 func applyChromiumPolicy(filePath string, patterns []string) error {
-	// Step 1. Create missing policy directories even if the browser is absent.
-	// The policy will already be in place if the user installs it later.
-	dir := filepath.Dir(filePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("could not create directory %s: %w", dir, err)
-	}
-
-	// Step 2. Build the policy object. Chromium automatically reads URLBlocklist
-	// from JSON files in its managed directory.
+	// Chromium automatically reads URLBlocklist from JSON files in its managed
+	// directory.
 	policy := map[string]interface{}{
 		"URLBlocklist": patterns,
 	}
@@ -792,8 +770,7 @@ func checkChromiumPolicy(filePath string, expectedPatterns []string) bool {
 
 // Shared policy helpers
 
-// removePolicyFile deletes a dedicated Chromium, Chrome or Brave policy file.
-// Repeated removal is safe because a missing file counts as success.
+// removePolicyFile deletes a policy or record file. Repeated removal is safe because a missing file counts as success.
 func removePolicyFile(filePath string) error {
 	err := os.Remove(filePath)
 	if err != nil && !os.IsNotExist(err) {
@@ -802,26 +779,34 @@ func removePolicyFile(filePath string) error {
 	return nil
 }
 
-// writeJSON serializes data as formatted JSON and replaces filePath atomically,
-// so a browser or a crash never sees a half-written file. Two-space indentation
-// helps system administrators inspect and debug the file.
-//
-// Identical content is not rewritten. A symbolic link is followed and its target
-// replaced. An existing file keeps its mode, owner and group, but not ACLs or
-// extended attributes. New files get mode 0644, which gives root read and write access and
-// everyone else read access. Browsers run as ordinary users and need to read
-// these policies. Only the owner should modify them.
+// writeJSON writes data as formatted JSON with writeFileAtomic.
 func writeJSON(filePath string, data interface{}) error {
 	jsonBytes, err := encodeJSON(data)
 	if err != nil {
 		return err
 	}
+	return writeFileAtomic(filePath, jsonBytes)
+}
 
+// writeFileAtomic replaces filePath through a temporary file and a rename, so a
+// browser or a crash never sees a half-written file. Missing parent directories
+// are created with mode 0755, which lets all users read and traverse them.
+//
+// Identical content is not rewritten. A symbolic link is followed and its target
+// replaced. An existing file keeps its mode, owner and group, but not ACLs or
+// extended attributes. New files get mode 0644, which gives root read and write
+// access and everyone else read access. Browsers run as ordinary users and need
+// to read these policies. Only the owner should modify them.
+func writeFileAtomic(filePath string, data []byte) error {
 	if target, err := filepath.EvalSymlinks(filePath); err == nil {
 		filePath = target
 	}
-	if current, err := os.ReadFile(filePath); err == nil && bytes.Equal(current, jsonBytes) {
+	if current, err := os.ReadFile(filePath); err == nil && bytes.Equal(current, data) {
 		return nil
+	}
+	dir := filepath.Dir(filePath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("could not create directory %s: %w", dir, err)
 	}
 	mode := os.FileMode(0644)
 	uid, gid := -1, -1
@@ -832,13 +817,13 @@ func writeJSON(filePath string, data interface{}) error {
 		}
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(filePath), "."+filepath.Base(filePath)+".tmp-*")
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(filePath)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("could not write %s: %w", filePath, err)
 	}
 	defer os.Remove(tmp.Name())
 
-	_, err = tmp.Write(jsonBytes)
+	_, err = tmp.Write(data)
 	if err == nil {
 		err = tmp.Chmod(mode)
 	}
