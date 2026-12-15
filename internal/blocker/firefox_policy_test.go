@@ -403,3 +403,63 @@ func TestFirefoxKeepsFileModeAndSymlink(t *testing.T) {
 		t.Error("check should read through the link")
 	}
 }
+
+func TestFirefoxPrunesOnlyEmptyContainersItCreated(t *testing.T) {
+	useTempFirefoxPaths(t)
+	if err := applyFirefoxPolicy(facebook); err != nil {
+		t.Fatal(err)
+	}
+
+	// An administrator adds an exception to the WebsiteFilter Open Turkey
+	// created. Stopping keeps it and the record of the file.
+	writePolicy(t, `{"policies":{"WebsiteFilter":{"Block":["*://*.facebook.com/*","*://facebook.com/*"],"Exceptions":["*://facebook.com/help/*"]}}}`)
+	if err := removeFirefoxPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	assertPolicy(t, `{"policies":{"WebsiteFilter":{"Exceptions":["*://facebook.com/help/*"]}}}`)
+
+	// Once the exception is gone, the empty containers Open Turkey created
+	// are removed, along with the file and the record.
+	writePolicy(t, `{"policies":{"WebsiteFilter":{}}}`)
+	if err := removeFirefoxPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	assertNoFile(t, firefoxPolicyPath)
+	assertNoFile(t, firefoxStatePath)
+}
+
+func TestFirefoxKeepsEmptyContainersFromOthers(t *testing.T) {
+	useTempFirefoxPaths(t)
+	original := `{"policies":{"WebsiteFilter":{"Block":[]}}}`
+	writePolicy(t, original)
+
+	if err := applyFirefoxPolicy(facebook); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeFirefoxPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	assertPolicy(t, original)
+	assertNoFile(t, firefoxStatePath)
+}
+
+func TestWriteJSONSkipsIdenticalContent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "open-turkey.json")
+	if err := writeJSON(path, map[string]interface{}{"URLBlocklist": []string{"facebook.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(path, map[string]interface{}{"URLBlocklist": []string{"facebook.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Error("identical content should not replace the file")
+	}
+}

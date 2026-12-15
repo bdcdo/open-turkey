@@ -159,6 +159,9 @@ func RemoveBrowserPolicies() error {
 }
 
 // IsBrowserPoliciesApplied checks every browser whose policy directory exists.
+// With no domains, the Chromium-based files must hold an empty list and Firefox
+// must hold no Open Turkey entry, so app-only blocks do not trigger a rewrite on
+// every daemon pass.
 // Each Chromium-based file must match the expected set. Firefox's shared Block
 // list must contain every expected pattern, with no leftover Open Turkey entry
 // for a domain that is no longer blocked. A single missing or changed policy
@@ -168,10 +171,6 @@ func IsBrowserPoliciesApplied(domains []string) bool {
 	// does.
 	patterns := firefoxPatterns(domains)
 	filters := chromiumFilters(domains)
-
-	if len(patterns) == 0 || len(filters) == 0 {
-		return false
-	}
 
 	// Check Firefox only if the policy directory exists. A missing directory may
 	// mean the browser is absent.
@@ -644,45 +643,37 @@ func (d *firefoxDoc) setBlock(block []interface{}) int {
 	return created
 }
 
-// prune deletes empty containers from Block outward, stopping at the first one
-// that is not empty or that Open Turkey did not create. A nil root means the
-// file should be deleted. It returns the level Open Turkey still owns.
+// prune deletes the empty containers Open Turkey created, from Block outward.
+// A nil root means the file should be deleted. It returns the level Open Turkey
+// still owns, which is levelNone once the outermost claimed container is gone.
 func (d *firefoxDoc) prune(created int) int {
-	if created < levelBlock || d.filter == nil || len(d.block) > 0 {
-		return created
+	if _, ok := d.filter["Block"]; ok && created >= levelBlock && len(d.block) == 0 {
+		delete(d.filter, "Block")
+		d.block = nil
 	}
-	if _, ok := d.filter["Block"]; !ok {
-		return created
+	if d.filter != nil && created >= levelWebsiteFilter && len(d.filter) == 0 {
+		delete(d.policies, "WebsiteFilter")
+		d.filter = nil
 	}
-	delete(d.filter, "Block")
-	d.block = nil
-	if created == levelBlock {
-		return levelNone
+	if d.policies != nil && created >= levelPolicies && len(d.policies) == 0 {
+		delete(d.root, "policies")
+		d.policies = nil
 	}
-
-	if len(d.filter) > 0 {
-		return created
-	}
-	delete(d.policies, "WebsiteFilter")
-	d.filter = nil
-	if created == levelWebsiteFilter {
-		return levelNone
+	if d.root != nil && created >= levelFile && len(d.root) == 0 {
+		d.root = nil
 	}
 
-	if len(d.policies) > 0 {
-		return created
+	_, hasBlock := d.filter["Block"]
+	exists := map[int]bool{
+		levelBlock:         hasBlock,
+		levelWebsiteFilter: d.filter != nil,
+		levelPolicies:      d.policies != nil,
+		levelFile:          d.root != nil,
 	}
-	delete(d.root, "policies")
-	d.policies = nil
-	if created == levelPolicies {
+	if !exists[created] {
 		return levelNone
 	}
-
-	if len(d.root) > 0 {
-		return created
-	}
-	d.root = nil
-	return levelNone
+	return created
 }
 
 // readFirefoxState loads the ownership record. A missing record is empty.
@@ -815,8 +806,9 @@ func removePolicyFile(filePath string) error {
 // so a browser or a crash never sees a half-written file. Two-space indentation
 // helps system administrators inspect and debug the file.
 //
-// A symbolic link is followed and its target replaced. An existing file keeps
-// its mode. New files get mode 0644, which gives root read and write access and
+// Identical content is not rewritten. A symbolic link is followed and its target
+// replaced. An existing file keeps its mode, owner and group, but not ACLs or
+// extended attributes. New files get mode 0644, which gives root read and write access and
 // everyone else read access. Browsers run as ordinary users and need to read
 // these policies. Only the owner should modify them.
 func writeJSON(filePath string, data interface{}) error {
@@ -828,9 +820,16 @@ func writeJSON(filePath string, data interface{}) error {
 	if target, err := filepath.EvalSymlinks(filePath); err == nil {
 		filePath = target
 	}
+	if current, err := os.ReadFile(filePath); err == nil && bytes.Equal(current, jsonBytes) {
+		return nil
+	}
 	mode := os.FileMode(0644)
+	uid, gid := -1, -1
 	if info, err := os.Stat(filePath); err == nil {
 		mode = info.Mode().Perm()
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			uid, gid = int(st.Uid), int(st.Gid)
+		}
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(filePath), "."+filepath.Base(filePath)+".tmp-*")
@@ -842,6 +841,9 @@ func writeJSON(filePath string, data interface{}) error {
 	_, err = tmp.Write(jsonBytes)
 	if err == nil {
 		err = tmp.Chmod(mode)
+	}
+	if err == nil && uid >= 0 && (uid != os.Getuid() || gid != os.Getgid()) {
+		err = tmp.Chown(uid, gid)
 	}
 	if err == nil {
 		err = tmp.Sync()

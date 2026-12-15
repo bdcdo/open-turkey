@@ -139,9 +139,12 @@ var startCmd = &cobra.Command{
 		}
 
 		// Layer 3. Set Firefox and Chromium-based browser policies so the
-		// browser displays a managed block page.
+		// browser displays a managed block page. A failure here, such as an
+		// invalid Firefox policies.json that Open Turkey refuses to overwrite,
+		// is only a warning. The other layers still apply and the daemon
+		// retries every five seconds.
 		if err := blocker.ApplyBrowserPolicies(domains); err != nil {
-			return fmt.Errorf("could not apply browser policies: %w", err)
+			fmt.Fprintf(os.Stderr, "Warning: could not apply browser policies: %v\n", err)
 		}
 
 		// Layer 4. Terminate running blocked apps with SIGKILL (signal 9), which
@@ -444,8 +447,9 @@ func refreshEnforcement(database *db.DB) error {
 			return fmt.Errorf("could not reapply firewall rules: %w", err)
 		}
 
+		// As in start, a browser policy failure is only a warning.
 		if err := blocker.ApplyBrowserPolicies(domains); err != nil {
-			return fmt.Errorf("could not reapply browser policies: %w", err)
+			fmt.Fprintf(os.Stderr, "Warning: could not reapply browser policies: %v\n", err)
 		}
 
 		// Terminate processes for apps that are still blocked.
@@ -463,8 +467,10 @@ func refreshEnforcement(database *db.DB) error {
 			return fmt.Errorf("could not remove firewall rules: %w", err)
 		}
 
+		// The blocks are already inactive, so report a browser policy failure
+		// as a warning. The daemon retries the removal every five seconds.
 		if err := blocker.RemoveBrowserPolicies(); err != nil {
-			return fmt.Errorf("could not remove browser policies: %w", err)
+			fmt.Fprintf(os.Stderr, "Warning: could not remove browser policies: %v\n", err)
 		}
 	}
 
