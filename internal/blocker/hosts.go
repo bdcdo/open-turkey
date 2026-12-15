@@ -36,8 +36,8 @@ import (
 )
 
 // hostsPath points to the standard Unix and Linux hosts file used by the local
-// resolver.
-const hostsPath = "/etc/hosts"
+// resolver. It is a var so tests can substitute a temporary file.
+var hostsPath = "/etc/hosts"
 
 // beginMarker and endMarker delimit the section that Open Turkey owns. We can
 // replace everything between them without removing unrelated mappings.
@@ -48,7 +48,8 @@ const (
 
 // ApplyHosts blocks the supplied domains in /etc/hosts. It reads the current
 // file, removes the previous Open Turkey section to prevent duplicates, builds
-// the replacement mappings and writes the result with mode 0644.
+// the replacement mappings and writes the result with mode 0644 if anything
+// changed.
 //
 // Each domain gets two entries.
 //
@@ -65,14 +66,29 @@ func ApplyHosts(domains []string) error {
 		return fmt.Errorf("could not read file %s: %w", hostsPath, err)
 	}
 
+	origText := string(content)
+
 	// Step 2. Remove the previous section so changing the list or applying it
 	// twice does not duplicate entries.
-	cleanContent := removeOpenTurkeySection(string(content))
+	cleanContent := removeOpenTurkeySection(origText)
 
-	// Step 3. Build a section with two entries per domain, with and without the
-	// www. prefix.
+	// Step 3. Build a deduplicated section with two entries per domain, with
+	// and without the www. prefix.
 	var section strings.Builder
-	section.WriteString(beginMarker + "\n")
+	section.Grow(len(beginMarker) + len(endMarker) + len(domains)*64 + 4)
+	section.WriteString(beginMarker)
+	section.WriteByte('\n')
+
+	seen := make(map[string]struct{}, len(domains)*2)
+	writeHost := func(host string) {
+		if _, dup := seen[host]; dup {
+			return
+		}
+		seen[host] = struct{}{}
+		section.WriteString("0.0.0.0 ")
+		section.WriteString(host)
+		section.WriteByte('\n')
+	}
 
 	for _, domain := range domains {
 		// Normalize inputs such as "https://example.com/" and "example.com/".
@@ -82,21 +98,21 @@ func ApplyHosts(domains []string) error {
 		}
 
 		// Always include the normalized domain itself.
-		section.WriteString(fmt.Sprintf("0.0.0.0 %s\n", domain))
+		writeHost(domain)
 
 		// Add the other form by removing an existing www. prefix or adding one
 		// if absent.
 		if strings.HasPrefix(domain, "www.") {
 			// For www.facebook.com, also add facebook.com.
-			withoutWWW := strings.TrimPrefix(domain, "www.")
-			section.WriteString(fmt.Sprintf("0.0.0.0 %s\n", withoutWWW))
+			writeHost(strings.TrimPrefix(domain, "www."))
 		} else {
 			// For facebook.com, also add www.facebook.com.
-			section.WriteString(fmt.Sprintf("0.0.0.0 www.%s\n", domain))
+			writeHost("www." + domain)
 		}
 	}
 
-	section.WriteString(endMarker + "\n")
+	section.WriteString(endMarker)
+	section.WriteByte('\n')
 
 	// Step 4. Append the replacement section to the original entries. Separate
 	// them with a newline if the original text lacked one.
@@ -105,6 +121,11 @@ func ApplyHosts(domains []string) error {
 		finalContent += "\n"
 	}
 	finalContent += section.String()
+
+	// Skip rewriting /etc/hosts when the desired contents are already on disk.
+	if finalContent == origText {
+		return nil
+	}
 
 	// Step 5. Write the updated file. Mode 0644 gives the owner (root) read and
 	// write permissions (4+2), and the group and everyone else read permission
@@ -117,7 +138,8 @@ func ApplyHosts(domains []string) error {
 }
 
 // RemoveHosts clears the Open Turkey section from /etc/hosts when blocking ends.
-// Keep the rest of the file intact.
+// Keep the rest of the file intact. If no Open Turkey markers are present, do
+// not rewrite the file.
 func RemoveHosts() error {
 	// Step 1. Read the current contents.
 	content, err := os.ReadFile(hostsPath)
@@ -125,8 +147,18 @@ func RemoveHosts() error {
 		return fmt.Errorf("could not read file %s: %w", hostsPath, err)
 	}
 
+	text := string(content)
+
+	// Fast path: avoid unnecessary disk writes when /etc/hosts is already clean.
+	if !strings.Contains(text, beginMarker) && !strings.Contains(text, endMarker) {
+		return nil
+	}
+
 	// Step 2. Strip the Open Turkey section.
-	cleanContent := removeOpenTurkeySection(string(content))
+	cleanContent := removeOpenTurkeySection(text)
+	if cleanContent == text {
+		return nil
+	}
 
 	// Step 3. Write back the remaining entries.
 	if err := os.WriteFile(hostsPath, []byte(cleanContent), 0644); err != nil {
@@ -136,7 +168,7 @@ func RemoveHosts() error {
 	return nil
 }
 
-// IsHostsApplied checks for both Open Turkey markers and mappings for all
+// IsHostsApplied checks for both Open Turkey markers and exact mappings for all
 // expected domains with and without www. A missing entry returns false so the
 // daemon can restore rules removed by a manual edit.
 func IsHostsApplied(domains []string) bool {
@@ -155,9 +187,10 @@ func IsHostsApplied(domains []string) bool {
 		return false
 	}
 
-	// Check 2. Extract only the managed section. An entry elsewhere in the file
-	// should not satisfy this check.
-	section := extractOpenTurkeySection(text)
+	// Check 2. Parse only the managed section into a set for O(1) exact line
+	// lookups. This avoids O(D^2) substring scans and prevents partial matches
+	// such as "0.0.0.0 x.com" matching "0.0.0.0 x.com.br".
+	entries := extractOpenTurkeyEntrySet(text)
 
 	// Check 3. Look for every expected domain.
 	for _, domain := range domains {
@@ -166,23 +199,18 @@ func IsHostsApplied(domains []string) bool {
 			continue
 		}
 
-		// Look for the address and domain together to reduce false matches from
-		// other hostnames containing the same domain.
-		primaryEntry := fmt.Sprintf("0.0.0.0 %s", domain)
-		if !strings.Contains(section, primaryEntry) {
+		if _, ok := entries["0.0.0.0 "+domain]; !ok {
 			return false
 		}
 
 		// Also check the alternate spelling with or without www.
 		if strings.HasPrefix(domain, "www.") {
 			withoutWWW := strings.TrimPrefix(domain, "www.")
-			alternateEntry := fmt.Sprintf("0.0.0.0 %s", withoutWWW)
-			if !strings.Contains(section, alternateEntry) {
+			if _, ok := entries["0.0.0.0 "+withoutWWW]; !ok {
 				return false
 			}
 		} else {
-			wwwEntry := fmt.Sprintf("0.0.0.0 www.%s", domain)
-			if !strings.Contains(section, wwwEntry) {
+			if _, ok := entries["0.0.0.0 www."+domain]; !ok {
 				return false
 			}
 		}
@@ -236,25 +264,35 @@ func removeOpenTurkeySection(content string) string {
 	return finalText
 }
 
-// extractOpenTurkeySection returns only the text between the markers.
-// IsHostsApplied uses it to check the domains under Open Turkey's control.
-func extractOpenTurkeySection(content string) string {
-	lines := strings.Split(content, "\n")
-	var section []string
+// extractOpenTurkeyEntrySet returns a set of trimmed lines between the markers.
+// IsHostsApplied uses it for O(1) exact membership checks per domain.
+func extractOpenTurkeyEntrySet(content string) map[string]struct{} {
+	entries := make(map[string]struct{})
 	inSection := false
 
-	for _, line := range lines {
-		if strings.TrimSpace(line) == beginMarker {
+	remaining := content
+	for len(remaining) > 0 {
+		var line string
+		if idx := strings.IndexByte(remaining, '\n'); idx >= 0 {
+			line = remaining[:idx]
+			remaining = remaining[idx+1:]
+		} else {
+			line = remaining
+			remaining = ""
+		}
+
+		trimmed := strings.TrimSpace(line)
+		if trimmed == beginMarker {
 			inSection = true
 			continue
 		}
-		if strings.TrimSpace(line) == endMarker {
+		if trimmed == endMarker {
 			break // Stop at the end marker.
 		}
-		if inSection {
-			section = append(section, line)
+		if inSection && trimmed != "" {
+			entries[trimmed] = struct{}{}
 		}
 	}
 
-	return strings.Join(section, "\n")
+	return entries
 }

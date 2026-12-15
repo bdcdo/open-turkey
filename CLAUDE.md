@@ -73,9 +73,10 @@ processes. Keep each item below true, and keep a test for it in
 
 Known limits:
 
-- Reads that span several queries (`GetBlock`, `GetActiveBlocks`) do not use a
-  transaction, so a concurrent edit can make one result mix two states. The
-  daemon corrects this on its next pass five seconds later.
+- Reads that span several queries (`GetBlock`, `GetActiveBlocks`,
+  `GetActiveEnforcement`) do not use a transaction, so a concurrent edit can
+  make one result mix two states. The daemon corrects this on its next pass
+  five seconds later.
 
 ## System installation
 

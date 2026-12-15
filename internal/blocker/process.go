@@ -40,10 +40,20 @@
 package blocker
 
 import (
+	"bytes"
+	"io"
 	"os"
-	"strconv"
 	"strings"
 	"syscall"
+)
+
+// Package-level hooks let tests exercise /proc scanning against a temporary
+// directory without sending real signals.
+var (
+	procDir     = "/proc"
+	killProcess = func(pid int) error {
+		return syscall.Kill(pid, syscall.SIGKILL)
+	}
 )
 
 // KillBlocked scans running processes and terminates matches for processNames,
@@ -53,131 +63,184 @@ import (
 //	killed, err := blocker.KillBlocked([]string{"firefox", "chrome"})
 //	fmt.Printf("Processes terminated: %d\n", killed)
 func KillBlocked(processNames []string) (int, error) {
-	// An empty list requires no action. Report zero processes and no error.
-	if len(processNames) == 0 {
+	targets := normalizeProcessTargets(processNames)
+	if len(targets) == 0 {
 		return 0, nil
 	}
 
-	// Read /proc. Numeric entries such as "1234" represent processes. Named
-	// entries such as "cpuinfo" contain other system information.
-	entries, err := os.ReadDir("/proc")
+	// Open /proc and read raw entry names directly. Unlike os.ReadDir,
+	// Readdirnames avoids allocating DirEntry structs and sorting hundreds of
+	// entries we only need to scan once.
+	dir, err := os.Open(procDir)
 	if err != nil {
-		// Failure to read /proc can indicate a missing proc filesystem, which is
-		// unusual on Linux.
+		return 0, err
+	}
+	names, err := dir.Readdirnames(-1)
+	dir.Close()
+	if err != nil {
 		return 0, err
 	}
 
 	// Getpid identifies this instance of Open Turkey so we can skip it.
 	selfPID := os.Getpid()
 
-	// Count successful terminations.
+	// Reuse a single buffer across all /proc/[pid]/comm and /proc/[pid]/cmdline
+	// reads to avoid per-file fstat and heap allocations from os.ReadFile.
+	buf := make([]byte, 8192)
 	killed := 0
 
-	// Look for process IDs among the /proc entries.
-	for _, entry := range entries {
-		// Try converting each name to a number. For example, "1234" yields a PID
-		// and "cpuinfo" fails conversion.
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil {
-			// Skip nonnumeric entries.
+	for _, name := range names {
+		pid, ok := parsePID(name)
+		if !ok {
 			continue
 		}
 
-		// Always spare PID 1 (init or systemd), the first process started by the
-		// kernel and the ancestor of other processes. The system depends on it.
-		if pid == 1 {
+		// Always spare PID 1 (init or systemd) and this process itself.
+		if pid == 1 || pid == selfPID {
 			continue
 		}
 
-		// Always spare this process so Open Turkey can keep enforcing blocks.
-		if pid == selfPID {
-			continue
-		}
-
-		// Check the process against the block list using the two strategies
-		// below.
-		if matchesBlockedProcess(pid, processNames) {
-			// Ask the kernel to send SIGKILL (signal 9). The matching process
-			// cannot intercept or ignore it.
-			err := syscall.Kill(pid, syscall.SIGKILL)
-			if err != nil {
-				// The process may already have exited between the directory scan
-				// and the signal. Ignore individual failures and move on.
+		pidPath := procDir + "/" + name
+		if matchesBlockedProcess(pidPath, targets, buf) {
+			if err := killProcess(pid); err != nil {
+				// The process may already have exited between the scan and the
+				// signal. Ignore individual failures and move on.
 				continue
 			}
-			// Count the successful signal.
 			killed++
 		}
 	}
 
-	// Return the count. Processes disappearing during a scan are normal and
-	// should not cause the whole operation to fail.
 	return killed, nil
 }
 
-// matchesBlockedProcess checks a PID against blocked names using two sources.
-//
-// The short name in /proc/[pid]/comm is quick to read and works well for names
-// like firefox, firefox-esr and chrome. Names longer than 15 bytes may be
-// truncated.
-//
-// The full command line in /proc/[pid]/cmdline includes paths and arguments. For
-// example, comm might say "python3" while cmdline reveals "/usr/bin/python3
-// /opt/slack/slack".
-func matchesBlockedProcess(pid int, processNames []string) bool {
-	// Build the base path, for example "/proc/1234".
-	pidPath := "/proc/" + strconv.Itoa(pid)
+func normalizeProcessTargets(processNames []string) [][]byte {
+	if len(processNames) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(processNames))
+	targets := make([][]byte, 0, len(processNames))
+	for _, name := range processNames {
+		if name == "" {
+			continue
+		}
+		lower := strings.ToLower(name)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		targets = append(targets, []byte(lower))
+	}
+	return targets
+}
 
-	// First check comm. It contains the short name without paths or arguments,
-	// often with a trailing newline, for example "firefox\n".
-	commBytes, err := os.ReadFile(pidPath + "/comm")
+func parsePID(name string) (int, bool) {
+	if len(name) == 0 {
+		return 0, false
+	}
+	pid := 0
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		pid = pid*10 + int(c-'0')
+	}
+	return pid, true
+}
+
+// matchesBlockedProcess checks a PID against blocked names using /proc/[pid]/comm
+// and /proc/[pid]/cmdline, reusing buf to minimize allocations.
+func matchesBlockedProcess(pidPath string, targets [][]byte, buf []byte) bool {
+	// First check comm (short process name, up to 15 bytes + newline).
+	commBytes, err := readProcFile(pidPath+"/comm", buf)
 	if err == nil {
-		// TrimSpace removes surrounding whitespace, turning "firefox\n" into
-		// "firefox".
-		comm := strings.TrimSpace(string(commBytes))
-
-		// EqualFold treats "Firefox", "FIREFOX" and "firefox" as the same name.
-		for _, name := range processNames {
-			if strings.EqualFold(comm, name) {
-				return true
+		comm := bytes.TrimSpace(commBytes)
+		if len(comm) > 0 {
+			comm = toLowerBytes(comm)
+			for _, target := range targets {
+				if bytes.Equal(comm, target) {
+					return true
+				}
 			}
 		}
 	}
-	// If comm cannot be read, the process may have exited. Try the other source
-	// anyway.
 
-	// Next check cmdline. Linux separates command-line arguments with NUL bytes.
-	// For example, "/usr/bin/firefox", "--new-window" and "https://google.com"
-	// would be separated by NULs.
-	cmdlineBytes, err := os.ReadFile(pidPath + "/cmdline")
-	if err != nil {
-		// An unreadable command line may indicate an exited process. Without a
-		// confirmed match, return false.
+	// Next check cmdline (NUL-separated arguments).
+	cmdlineBytes, err := readProcFile(pidPath+"/cmdline", buf)
+	if err != nil || len(cmdlineBytes) == 0 {
 		return false
 	}
 
-	// Convert bytes to a string and split on NUL to get arguments such as
-	// ["/usr/bin/firefox", "--new-window", "https://google.com"].
-	cmdline := string(cmdlineBytes)
-	args := strings.Split(cmdline, "\x00")
-
-	// Check every argument against every blocked name. A substring search finds
-	// "firefox" inside "/usr/bin/firefox". Lowercase both strings to ignore
-	// case.
-	for _, arg := range args {
-		// Skip empty arguments, including a possible empty string after the
-		// final NUL.
-		if arg == "" {
+	// Iterate NUL-separated arguments in place without allocating a []string.
+	remaining := cmdlineBytes
+	for len(remaining) > 0 {
+		var arg []byte
+		if idx := bytes.IndexByte(remaining, 0); idx >= 0 {
+			arg = remaining[:idx]
+			remaining = remaining[idx+1:]
+		} else {
+			arg = remaining
+			remaining = nil
+		}
+		if len(arg) == 0 {
 			continue
 		}
-		argLower := strings.ToLower(arg)
-		for _, name := range processNames {
-			if strings.Contains(argLower, strings.ToLower(name)) {
+		arg = toLowerBytes(arg)
+		for _, target := range targets {
+			if bytes.Contains(arg, target) {
 				return true
 			}
 		}
 	}
 
-	// Neither source matched a blocked name.
 	return false
+}
+
+// readProcFile reads a small /proc virtual file into buf without calling Stat.
+// Most /proc comm and cmdline files fit in a single Read; larger cmdlines fall
+// back to io.ReadAll.
+func readProcFile(path string, buf []byte) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	n, err := f.Read(buf)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if n < len(buf) {
+		return buf[:n], nil
+	}
+
+	rest, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	if len(rest) == 0 {
+		return buf[:n], nil
+	}
+
+	full := make([]byte, n+len(rest))
+	copy(full, buf[:n])
+	copy(full[n:], rest)
+	return full, nil
+}
+
+// toLowerBytes lowercases ASCII bytes in place without allocating and falls
+// back to bytes.ToLower for multi-byte UTF-8 input.
+func toLowerBytes(b []byte) []byte {
+	for _, c := range b {
+		if c >= 0x80 {
+			return bytes.ToLower(b)
+		}
+	}
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return b
 }
