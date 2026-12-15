@@ -290,3 +290,95 @@ func TestActivateBlockRejectsEmptyMissingAndActiveBlocks(t *testing.T) {
 		t.Fatalf("second activation changed the block: %+v, %v", detail, err)
 	}
 }
+
+func TestListBlocksStatusesAndActiveEnforcement(t *testing.T) {
+	d := newTestDB(t)
+
+	// Verify indexes exist on sites(block_id) and apps(block_id).
+	for _, idx := range []string{"idx_sites_block_id", "idx_apps_block_id"} {
+		var name string
+		if err := d.conn.QueryRow("SELECT name FROM sqlite_master WHERE type='index' AND name=?", idx).Scan(&name); err != nil {
+			t.Fatalf("expected index %s to exist: %v", idx, err)
+		}
+	}
+
+	// Empty DB enforcement check.
+	hasActive, domains, apps, err := d.GetActiveEnforcement()
+	if err != nil || hasActive || len(domains) != 0 || len(apps) != 0 {
+		t.Fatalf("empty GetActiveEnforcement() = (%v, %v, %v, %v)", hasActive, domains, apps, err)
+	}
+
+	for _, name := range []string{"social", "games", "work"} {
+		if err := d.CreateBlock(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.AddSites("social", []string{"instagram.com", "reddit.com", "x.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddApps("social", []string{"discord", "telegram"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddSites("games", []string{"reddit.com", "steam.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddApps("games", []string{"steam", "discord"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// ListBlocks counts must be exact without Cartesian inflation.
+	blocks, err := d.ListBlocks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCounts := map[string][2]int{
+		"games":  {2, 2},
+		"social": {3, 2},
+		"work":   {0, 0},
+	}
+	if len(blocks) != len(wantCounts) {
+		t.Fatalf("ListBlocks returned %d blocks, want %d", len(blocks), len(wantCounts))
+	}
+	for _, b := range blocks {
+		want := wantCounts[b.Name]
+		if b.SiteCount != want[0] || b.AppCount != want[1] {
+			t.Errorf("block %q counts = (%d, %d), want %v", b.Name, b.SiteCount, b.AppCount, want)
+		}
+	}
+
+	if err := d.ActivateBlock("social", true, 300); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ActivateBlock("games", false, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	statuses, err := d.ListBlockStatuses()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStatuses := []BlockStatus{
+		{Name: "games", Active: true, Locked: false, LockChars: 0},
+		{Name: "social", Active: true, Locked: true, LockChars: 300},
+		{Name: "work", Active: false, Locked: false, LockChars: 0},
+	}
+	if !reflect.DeepEqual(statuses, wantStatuses) {
+		t.Fatalf("ListBlockStatuses() = %+v, want %+v", statuses, wantStatuses)
+	}
+
+	hasActive, domains, apps, err = d.GetActiveEnforcement()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasActive {
+		t.Fatal("expected hasActive=true")
+	}
+	wantDomains := []string{"instagram.com", "reddit.com", "steam.com", "x.com"}
+	wantApps := []string{"discord", "steam", "telegram"}
+	if !reflect.DeepEqual(domains, wantDomains) {
+		t.Fatalf("domains = %v, want %v", domains, wantDomains)
+	}
+	if !reflect.DeepEqual(apps, wantApps) {
+		t.Fatalf("apps = %v, want %v", apps, wantApps)
+	}
+}

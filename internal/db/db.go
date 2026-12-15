@@ -58,6 +58,14 @@ type BlockDetail struct {
 	CreatedAt    string
 }
 
+// BlockStatus holds the activation and lock state shown by "open-turkey status".
+type BlockStatus struct {
+	Name      string
+	Active    bool
+	Locked    bool
+	LockChars int
+}
+
 // ActiveBlockDetail tells the daemon what to enforce for one active block.
 type ActiveBlockDetail struct {
 	BlockName string
@@ -110,6 +118,9 @@ CREATE TABLE IF NOT EXISTS active_blocks (
     activated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (block_id) REFERENCES blocks(id) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS idx_sites_block_id ON sites(block_id);
+CREATE INDEX IF NOT EXISTS idx_apps_block_id  ON apps(block_id);
 `
 
 // Opening and closing the database
@@ -394,20 +405,17 @@ func deactivateIfEmpty(tx *sql.Tx, blockID int) error {
 }
 
 // ListBlocks retrieves all blocks and their site and app counts in one query.
-// LEFT JOIN includes blocks with no sites or apps, with a count of zero.
-// COUNT(DISTINCT ...) avoids double counting across multiple joins.
+// Scalar subqueries against the indexed block_id columns avoid the sites x apps
+// Cartesian product that two direct LEFT JOINs would produce on large blocks.
 func (d *DB) ListBlocks() ([]Block, error) {
 	query := `
 		SELECT
 			b.id,
 			b.name,
-			COUNT(DISTINCT s.id) AS site_count,
-			COUNT(DISTINCT a.id) AS app_count,
+			(SELECT COUNT(*) FROM sites s WHERE s.block_id = b.id) AS site_count,
+			(SELECT COUNT(*) FROM apps  a WHERE a.block_id = b.id) AS app_count,
 			b.created_at
 		FROM blocks b
-		LEFT JOIN sites s ON s.block_id = b.id
-		LEFT JOIN apps  a ON a.block_id = b.id
-		GROUP BY b.id
 		ORDER BY b.name
 	`
 
@@ -435,6 +443,40 @@ func (d *DB) ListBlocks() ([]Block, error) {
 	}
 
 	return blocks, nil
+}
+
+// ListBlockStatuses returns every block's activation and lock summary in a
+// single query, avoiding N+1 GetBlock lookups and loading unused site/app lists.
+func (d *DB) ListBlockStatuses() ([]BlockStatus, error) {
+	rows, err := d.conn.Query(`
+		SELECT
+			b.name,
+			CASE WHEN ab.id IS NOT NULL THEN 1 ELSE 0 END AS active,
+			COALESCE(ab.locked, 0) AS locked,
+			COALESCE(ab.lock_chars, 0) AS lock_chars
+		FROM blocks b
+		LEFT JOIN active_blocks ab ON ab.block_id = b.id
+		ORDER BY b.name
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("could not list block statuses: %w", err)
+	}
+	defer rows.Close()
+
+	var statuses []BlockStatus
+	for rows.Next() {
+		var s BlockStatus
+		if err := rows.Scan(&s.Name, &s.Active, &s.Locked, &s.LockChars); err != nil {
+			return nil, fmt.Errorf("could not read block status: %w", err)
+		}
+		statuses = append(statuses, s)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("could not iterate over block statuses: %w", err)
+	}
+
+	return statuses, nil
 }
 
 // GetBlock returns the block's sites, apps and activation state.
@@ -647,6 +689,31 @@ func (d *DB) IsBlockActive(name string) (bool, error) {
 }
 
 // Active block queries for the daemon
+
+// GetActiveEnforcement returns whether any block is active along with the
+// deduplicated lists of blocked domains and apps across all active blocks.
+// When no blocks are active, it returns after a single existence query without
+// scanning sites or apps.
+func (d *DB) GetActiveEnforcement() (hasActive bool, domains []string, apps []string, err error) {
+	if err := d.conn.QueryRow("SELECT EXISTS(SELECT 1 FROM active_blocks)").Scan(&hasActive); err != nil {
+		return false, nil, nil, fmt.Errorf("could not check active blocks: %w", err)
+	}
+	if !hasActive {
+		return false, nil, nil, nil
+	}
+
+	domains, err = d.GetAllBlockedDomains()
+	if err != nil {
+		return true, nil, nil, err
+	}
+
+	apps, err = d.GetAllBlockedApps()
+	if err != nil {
+		return true, nil, nil, err
+	}
+
+	return true, domains, apps, nil
+}
 
 // GetActiveBlocks returns all active blocks with their sites and apps so the
 // daemon knows what to enforce.

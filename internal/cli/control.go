@@ -114,16 +114,16 @@ var startCmd = &cobra.Command{
 		// Step 4. Apply four independent layers. Each uses a different
 		// mechanism, making them harder to circumvent together.
 
-		// Layer 1. Map blocked domains to the unspecified address 0.0.0.0 in
+		// Layer 1. Apply iptables rules before writing /etc/hosts so DNS
+		// lookups resolve real IPv4 destinations instead of 0.0.0.0.
+		if err := blocker.ApplyFirewall(domains); err != nil {
+			return fmt.Errorf("could not apply firewall rules: %w", err)
+		}
+
+		// Layer 2. Map blocked domains to the unspecified address 0.0.0.0 in
 		// /etc/hosts for programs using local name resolution.
 		if err := blocker.ApplyHosts(domains); err != nil {
 			return fmt.Errorf("could not apply /etc/hosts entries: %w", err)
-		}
-
-		// Layer 2. Use iptables to drop network packets to blocked IP addresses,
-		// even for direct connections.
-		if err := blocker.ApplyFirewall(domains); err != nil {
-			return fmt.Errorf("could not apply firewall rules: %w", err)
 		}
 
 		// Layer 3. Set Firefox and Chromium-based browser policies so the
@@ -271,32 +271,24 @@ var statusCmd = &cobra.Command{
 		}
 		defer database.Close()
 
-		// Step 2. ListBlocks retrieves all configured blocks with their site and
-		// app counts.
-		blocks, err := database.ListBlocks()
+		// Step 2. Fetch all blocks and their activation/lock state in one query.
+		statuses, err := database.ListBlockStatuses()
 		if err != nil {
 			return err
 		}
 
 		// Tell the user how to create the first block if the list is empty.
-		if len(blocks) == 0 {
+		if len(statuses) == 0 {
 			fmt.Println("No blocks configured. Create one with 'open-turkey block create'.")
 			return nil
 		}
 
-		// Step 3. GetBlock supplies the activation state, lock status and
-		// challenge length for each block. Sort the display lines into active
-		// and inactive lists and mark locked blocks with [LOCKED].
+		// Step 3. Sort the display lines into active and inactive lists and
+		// mark locked blocks with [LOCKED].
 		var activeBlocks []string
 		var inactiveBlocks []string
 
-		for _, block := range blocks {
-			// Read the complete details, including Active, Locked and LockChars.
-			detail, err := database.GetBlock(block.Name)
-			if err != nil {
-				return err
-			}
-
+		for _, detail := range statuses {
 			if detail.Active {
 				// For active blocks, include lock information when applicable.
 				if detail.Locked {
@@ -420,32 +412,24 @@ func unlockBlock(database *db.DB, blockName string, in io.Reader, out io.Writer)
 // domains and apps so those blocks continue working. If no blocks remain active,
 // clear all layers so Open Turkey no longer blocks any sites or apps.
 func refreshEnforcement(database *db.DB) error {
-	// Retrieve the domains and apps from the remaining active blocks.
-	domains, err := database.GetAllBlockedDomains()
+	// Check whether any blocks remain active and load deduplicated domains and
+	// apps only if needed.
+	hasActive, domains, apps, err := database.GetActiveEnforcement()
 	if err != nil {
-		return fmt.Errorf("could not retrieve remaining blocked domains: %w", err)
+		return fmt.Errorf("could not retrieve active enforcement state: %w", err)
 	}
 
-	apps, err := database.GetAllBlockedApps()
-	if err != nil {
-		return fmt.Errorf("could not retrieve remaining blocked apps: %w", err)
-	}
-
-	// Check whether any blocks are still active.
-	activeBlocks, err := database.GetActiveBlocks()
-	if err != nil {
-		return fmt.Errorf("could not retrieve active blocks: %w", err)
-	}
-
-	if len(activeBlocks) > 0 {
-		// Rebuild all layers from scratch with the remaining rules.
-
-		if err := blocker.ApplyHosts(domains); err != nil {
-			return fmt.Errorf("could not reapply /etc/hosts entries: %w", err)
-		}
+	if hasActive {
+		// Rebuild all layers from scratch with the remaining rules. Apply
+		// firewall rules before /etc/hosts so DNS lookups for newly added
+		// domains resolve real IPv4 addresses rather than 0.0.0.0.
 
 		if err := blocker.ApplyFirewall(domains); err != nil {
 			return fmt.Errorf("could not reapply firewall rules: %w", err)
+		}
+
+		if err := blocker.ApplyHosts(domains); err != nil {
+			return fmt.Errorf("could not reapply /etc/hosts entries: %w", err)
 		}
 
 		// As in start, a browser policy failure is only a warning.
