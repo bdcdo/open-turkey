@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/brunodcdo/open-turkey/internal/blocker"
 	"github.com/brunodcdo/open-turkey/internal/db"
@@ -66,6 +67,54 @@ func editBlock(edit func(*db.DB) (active bool, err error)) error {
 	}
 	if active {
 		return refreshEnforcement(database)
+	}
+	return nil
+}
+
+// ruleArgs turns the site or app arguments of an edit into the values to
+// save or remove. It applies normalize to each argument and drops repeats, so
+// a value given twice is added or removed once. It rejects an argument that
+// is blank after normalization, such as "https://", because no enforcement
+// layer could block it. The error names that argument.
+func ruleArgs(args []string, kind string, normalize func(string) string) ([]string, error) {
+	values := make([]string, 0, len(args))
+	seen := make(map[string]bool, len(args))
+	for _, arg := range args {
+		value := normalize(arg)
+		if value == "" {
+			return nil, fmt.Errorf("invalid %s %q: it names nothing to block", kind, arg)
+		}
+		if !seen[value] {
+			seen[value] = true
+			values = append(values, value)
+		}
+	}
+	return values, nil
+}
+
+// siteArgs normalizes domains to the format the database stores.
+func siteArgs(args []string) ([]string, error) {
+	return ruleArgs(args, "domain", blocker.NormalizeDomain)
+}
+
+// appArgs normalizes process names to the form the process layer compares.
+func appArgs(args []string) ([]string, error) {
+	return ruleArgs(args, "process name", blocker.NormalizeProcessName)
+}
+
+// addRules saves values with add, then reports how many it saved and lists
+// those the block already had. kind names the values in the report.
+func addRules(block, kind string, values []string, add func(*db.DB) ([]string, bool, error)) error {
+	var existing []string
+	if err := editBlock(func(d *db.DB) (active bool, err error) {
+		existing, active, err = add(d)
+		return active, err
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("%s added to block '%s': %d.\n", kind, block, len(values)-len(existing))
+	if len(existing) > 0 {
+		fmt.Printf("Already in the block: %s.\n", strings.Join(existing, ", "))
 	}
 	return nil
 }
@@ -126,22 +175,14 @@ var blockAddSiteCmd = &cobra.Command{
 	// MinimumNArgs(2) requires a block name and at least one domain.
 	Args: cobra.MinimumNArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// The first argument names the block.
+		// The first argument names the block, and the slice args[1:] holds the
+		// domains.
 		name := args[0]
-		// The slice args[1:] contains all arguments from the second one onward.
-		// Normalize each domain before storing it so the database uses a
-		// consistent format.
-		domains := make([]string, len(args[1:]))
-		for i, d := range args[1:] {
-			domains[i] = blocker.NormalizeDomain(d)
-		}
-
-		if err := editBlock(func(d *db.DB) (bool, error) { return d.AddSites(name, domains) }); err != nil {
+		domains, err := siteArgs(args[1:])
+		if err != nil {
 			return err
 		}
-
-		fmt.Printf("Added sites to block '%s'.\n", name)
-		return nil
+		return addRules(name, "Sites", domains, func(d *db.DB) ([]string, bool, error) { return d.AddSites(name, domains) })
 	},
 }
 
@@ -157,9 +198,9 @@ var blockRemoveSiteCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 		// Normalize each domain to match the stored value.
-		domains := make([]string, len(args[1:]))
-		for i, d := range args[1:] {
-			domains[i] = blocker.NormalizeDomain(d)
+		domains, err := siteArgs(args[1:])
+		if err != nil {
+			return err
 		}
 
 		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveSites(name, domains) }); err != nil {
@@ -185,14 +226,11 @@ var blockAddAppCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 		// Process names to block, for example "discord" and "telegram".
-		processNames := args[1:]
-
-		if err := editBlock(func(d *db.DB) (bool, error) { return d.AddApps(name, processNames) }); err != nil {
+		processNames, err := appArgs(args[1:])
+		if err != nil {
 			return err
 		}
-
-		fmt.Printf("Added apps to block '%s'.\n", name)
-		return nil
+		return addRules(name, "Apps", processNames, func(d *db.DB) ([]string, bool, error) { return d.AddApps(name, processNames) })
 	},
 }
 
@@ -207,7 +245,10 @@ var blockRemoveAppCmd = &cobra.Command{
 	Args:  cobra.MinimumNArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-		processNames := args[1:]
+		processNames, err := appArgs(args[1:])
+		if err != nil {
+			return err
+		}
 
 		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveApps(name, processNames) }); err != nil {
 			return err

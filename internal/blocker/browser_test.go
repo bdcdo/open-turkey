@@ -24,6 +24,13 @@ func TestNormalizeDomain(t *testing.T) {
 		{"strip trailing dot", "example.com.", "example.com"},
 		{"empty string", "", ""},
 		{"whitespace only", "   ", ""},
+		{"URL without host", "https://", ""},
+		{"URL with only a path", "https:///feed", ""},
+		{"path only", "/", ""},
+		{"URL that does not parse", "https://exa mple.com", ""},
+		{"URL with an invalid port", "https://example.com:abc", ""},
+		{"URL in the query of a domain", "youtube.com/redirect?q=https://x.com", "youtube.com"},
+		{"URL in the query after a port", "example.com:443/?next=https://x.com", "example.com"},
 	}
 
 	for _, c := range cases {

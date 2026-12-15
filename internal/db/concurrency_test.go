@@ -57,7 +57,7 @@ func TestEditWaitsForAnotherWriter(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := editor.AddSites(name, []string{"example.com"})
+		_, _, err := editor.AddSites(name, []string{"example.com"})
 		done <- err
 	}()
 
@@ -117,7 +117,7 @@ func TestRemoveBlockCascadesOnAnyConnection(t *testing.T) {
 	if err := d.CreateBlock(name); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddSites(name, []string{"example.com"}); err != nil {
+	if _, _, err := d.AddSites(name, []string{"example.com"}); err != nil {
 		t.Fatal(err)
 	}
 
