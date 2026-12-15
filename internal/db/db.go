@@ -174,16 +174,32 @@ func (d *DB) CreateBlock(name string) error {
 	return nil
 }
 
+// editableBlockID checks the lock in the same SQLite transaction as the edit.
+// A concurrent activation cannot slip between the check and a successful write.
+func editableBlockID(tx *sql.Tx, name string) (int, error) {
+	var id int
+	var locked bool
+	err := tx.QueryRow(`
+		SELECT b.id, COALESCE(ab.locked, 0)
+		FROM blocks b LEFT JOIN active_blocks ab ON ab.block_id = b.id
+		WHERE b.name = ?
+	`, name).Scan(&id, &locked)
+	if err == sql.ErrNoRows {
+		return 0, fmt.Errorf("block '%s' was not found", name)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("could not check lock for block '%s': %w", name, err)
+	}
+	if locked {
+		return 0, fmt.Errorf("block '%s' is locked. Run 'open-turkey unlock <block>' before editing it", name)
+	}
+	return id, nil
+}
+
 // AddSites adds domains to an existing block in a single transaction. If the
 // third insert fails, for example, the first two roll back as well. This keeps
 // the list consistent.
 func (d *DB) AddSites(blockName string, domains []string) error {
-	// Look up the block ID by name.
-	blockID, err := d.getBlockID(blockName)
-	if err != nil {
-		return err
-	}
-
 	// Start the transaction.
 	tx, err := d.conn.Begin()
 	if err != nil {
@@ -192,6 +208,11 @@ func (d *DB) AddSites(blockName string, domains []string) error {
 	// A deferred rollback is safe after a successful commit because it has no
 	// further effect.
 	defer tx.Rollback()
+
+	blockID, err := editableBlockID(tx, blockName)
+	if err != nil {
+		return err
+	}
 
 	// Prepare the statement once and reuse it for each domain to avoid preparing
 	// a separate INSERT for every row.
@@ -217,16 +238,16 @@ func (d *DB) AddSites(blockName string, domains []string) error {
 // AddApps adds process names to an existing block. Like AddSites, it uses a
 // transaction to keep the batch atomic.
 func (d *DB) AddApps(blockName string, processNames []string) error {
-	blockID, err := d.getBlockID(blockName)
-	if err != nil {
-		return err
-	}
-
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return fmt.Errorf("could not start transaction: %w", err)
 	}
 	defer tx.Rollback()
+
+	blockID, err := editableBlockID(tx, blockName)
+	if err != nil {
+		return err
+	}
 
 	stmt, err := tx.Prepare("INSERT INTO apps (block_id, process_name) VALUES (?, ?)")
 	if err != nil {
@@ -250,16 +271,16 @@ func (d *DB) AddApps(blockName string, processNames []string) error {
 // RemoveSites removes domains from an existing block. If a requested domain is
 // missing, the operation returns an error and rolls back the batch.
 func (d *DB) RemoveSites(blockName string, domains []string) error {
-	blockID, err := d.getBlockID(blockName)
-	if err != nil {
-		return err
-	}
-
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return fmt.Errorf("could not start transaction: %w", err)
 	}
 	defer tx.Rollback()
+
+	blockID, err := editableBlockID(tx, blockName)
+	if err != nil {
+		return err
+	}
 
 	stmt, err := tx.Prepare("DELETE FROM sites WHERE block_id = ? AND domain = ?")
 	if err != nil {
@@ -291,16 +312,16 @@ func (d *DB) RemoveSites(blockName string, domains []string) error {
 // RemoveApps removes process names from an existing block. If a requested
 // process is missing, the operation returns an error and rolls back the batch.
 func (d *DB) RemoveApps(blockName string, processNames []string) error {
-	blockID, err := d.getBlockID(blockName)
-	if err != nil {
-		return err
-	}
-
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return fmt.Errorf("could not start transaction: %w", err)
 	}
 	defer tx.Rollback()
+
+	blockID, err := editableBlockID(tx, blockName)
+	if err != nil {
+		return err
+	}
 
 	stmt, err := tx.Prepare("DELETE FROM apps WHERE block_id = ? AND process_name = ?")
 	if err != nil {
@@ -422,26 +443,29 @@ func (d *DB) GetBlock(name string) (*BlockDetail, error) {
 // RemoveBlock deletes a block by name. Users must deactivate a block first to
 // avoid accidentally removing a block while it is in use.
 func (d *DB) RemoveBlock(name string) error {
-	// Check for an active block before deleting it.
-	active, err := d.IsBlockActive(name)
-	if err != nil {
-		return err
-	}
-	if active {
-		return fmt.Errorf("cannot remove active block '%s'. Deactivate it first", name)
-	}
-
-	result, err := d.conn.Exec("DELETE FROM blocks WHERE name = ?", name)
+	// Check activity in the DELETE itself so a concurrent start cannot
+	// activate the block between the check and the deletion.
+	result, err := d.conn.Exec(`
+		DELETE FROM blocks WHERE name = ?
+		AND NOT EXISTS (SELECT 1 FROM active_blocks WHERE block_id = blocks.id)
+	`, name)
 	if err != nil {
 		return fmt.Errorf("could not remove block '%s': %w", name, err)
 	}
 
-	// If RowsAffected returns zero, no block had that name.
+	// Distinguish an active block from a missing one if nothing was deleted.
 	rowsAffected, err := result.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("could not verify removal of block '%s': %w", name, err)
 	}
 	if rowsAffected == 0 {
+		active, err := d.IsBlockActive(name)
+		if err != nil {
+			return err
+		}
+		if active {
+			return fmt.Errorf("cannot remove active block '%s'. Deactivate it first", name)
+		}
 		return fmt.Errorf("block '%s' was not found", name)
 	}
 
@@ -668,8 +692,25 @@ func (d *DB) GetAllSitesRaw() ([]SiteRow, error) {
 
 // UpdateSiteDomain updates a site's domain by ID.
 func (d *DB) UpdateSiteDomain(id int, domain string) error {
-	_, err := d.conn.Exec("UPDATE sites SET domain = ? WHERE id = ?", domain, id)
-	return err
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return fmt.Errorf("could not start transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var name string
+	if err := tx.QueryRow(`
+		SELECT b.name FROM blocks b JOIN sites s ON s.block_id = b.id WHERE s.id = ?
+	`, id).Scan(&name); err != nil {
+		return fmt.Errorf("could not find the block for site %d: %w", id, err)
+	}
+	if _, err := editableBlockID(tx, name); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("UPDATE sites SET domain = ? WHERE id = ?", domain, id); err != nil {
+		return fmt.Errorf("could not update site %d: %w", id, err)
+	}
+	return tx.Commit()
 }
 
 // Private helpers

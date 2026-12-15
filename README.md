@@ -50,7 +50,7 @@ The installed program is independent of the source directory — once installed,
 
 - **Block**: a set of sites/apps you want to block together.
 - **Active**: a block that is currently in effect (the system is enforcing it).
-- **Lock (`--lock`)**: when enabled, prevents deactivation via `stop`. The only way to deactivate a locked block is `unlock`, which requires completing a typing challenge — deliberate friction to outlast an impulse.
+- **Lock (`--lock`)**: when enabled, prevents deactivation via `stop` and freezes the lists of sites and apps. The only way to deactivate a locked block is `unlock`, which requires completing a typing challenge — deliberate friction to outlast an impulse.
 
 ## Commands
 
@@ -116,8 +116,8 @@ open-turkey block remove-site social-media instagram.com
 
 Notes:
 
-- If the block is **active**, Open Turkey re-applies the layers so the change takes effect immediately.
-- If the block is **active and locked**, you **cannot** edit its sites/apps. Run `open-turkey unlock <block>` first (which deactivates it), make your changes, then activate again.
+- If the block is **active and unlocked**, Open Turkey re-applies the layers immediately. Removing the last site or app deactivates the empty block.
+- If the block is **active and locked**, you **cannot** add or remove sites or apps, even the last entry. Run `open-turkey unlock <block>` first (which deactivates it), make your changes, then activate again.
 
 Remove an app (process) from a block:
 
