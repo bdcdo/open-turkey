@@ -433,9 +433,10 @@ func TestListBlocksStatusesAndActiveEnforcement(t *testing.T) {
 
 // TestOpenDBMergesDuplicateRules opens a database saved before the unique
 // indexes, in which a locked active block and an inactive block hold repeated
-// sites and apps, some differing only in case. OpenDB keeps one row per value
-// and block, with process names in lowercase, and leaves the activation and
-// its lock as they were, so the same sites and apps stay blocked. It swaps the
+// sites and apps, some differing only in case or surrounding spaces, and blank
+// ones. OpenDB deletes the blank rows, keeps one row per value and block, with
+// process names trimmed and in lowercase, and leaves the activation and its
+// lock as they were, so the same sites and apps stay blocked. It swaps the
 // older indexes for the unique ones. Opening the database again changes
 // nothing.
 func TestOpenDBMergesDuplicateRules(t *testing.T) {
@@ -452,11 +453,11 @@ func TestOpenDBMergesDuplicateRules(t *testing.T) {
 		CREATE INDEX idx_apps_block_id  ON apps(block_id);
 		INSERT INTO blocks (id, name) VALUES (1, 'locked'), (2, 'open');
 		INSERT INTO sites (block_id, domain) VALUES
-			(1, 'a.com'), (1, 'a.com'), (1, 'b.com'), (1, 'a.com'),
-			(2, 'a.com'), (2, 'c.com'), (2, 'c.com');
+			(1, 'a.com'), (1, 'a.com'), (1, 'b.com'), (1, 'a.com'), (1, ''),
+			(2, 'a.com'), (2, 'c.com'), (2, 'c.com'), (2, '  ');
 		INSERT INTO apps (block_id, process_name) VALUES
-			(1, 'Discord'), (1, 'discord'), (1, 'DISCORD'),
-			(2, 'Steam'), (2, 'steam'), (2, 'Slack');
+			(1, 'Discord'), (1, 'discord'), (1, 'DISCORD'), (1, ''),
+			(2, 'Steam'), (2, 'steam'), (2, ' Slack' || char(9)), (2, '  ');
 		INSERT INTO active_blocks (block_id, locked, lock_chars) VALUES (1, 1, 300);
 	`); err != nil {
 		t.Fatal(err)

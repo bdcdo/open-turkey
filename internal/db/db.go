@@ -127,17 +127,27 @@ CREATE TABLE IF NOT EXISTS active_blocks (
 // would reject, and may hold process names with capitals. The process layer
 // compares names in lowercase, so it treats "Steam" and "steam" as one app.
 //
-// Each DELETE keeps the oldest row of each repeated value, comparing process
-// names in lowercase, and the UPDATE saves the remaining names in lowercase.
-// Every block, locked or not, therefore still blocks the same sites and apps.
+// The first two statements delete blank sites and apps, which older versions
+// saved and remove-site and remove-app now reject. The process layer and the
+// other layers skip a blank value or match it against nothing a user meant.
+// The next two keep the oldest row of each repeated value, comparing process
+// names in lowercase and without surrounding whitespace, and the UPDATE saves
+// the remaining names in that form, the one add-app saves. A block, locked or
+// not, therefore still blocks the same sites and apps, except that a process
+// name saved with surrounding spaces now matches that process. The activation
+// and lock of a block are never changed, even if it is left empty.
 // The unique indexes start with block_id, so they also serve the lookups by
 // block that the older single-column indexes served, and those are dropped.
 // Every statement is idempotent, and openDB runs them only while a unique
 // index is missing.
 const uniqueRules = `
+DELETE FROM sites WHERE trim(domain, ' ' || char(9, 10, 13)) = '';
+DELETE FROM apps  WHERE trim(process_name, ' ' || char(9, 10, 13)) = '';
 DELETE FROM sites WHERE id NOT IN (SELECT MIN(id) FROM sites GROUP BY block_id, domain);
-DELETE FROM apps  WHERE id NOT IN (SELECT MIN(id) FROM apps  GROUP BY block_id, lower(process_name));
-UPDATE apps SET process_name = lower(process_name) WHERE process_name != lower(process_name);
+DELETE FROM apps  WHERE id NOT IN (
+    SELECT MIN(id) FROM apps GROUP BY block_id, lower(trim(process_name, ' ' || char(9, 10, 13))));
+UPDATE apps SET process_name = lower(trim(process_name, ' ' || char(9, 10, 13)))
+    WHERE process_name != lower(trim(process_name, ' ' || char(9, 10, 13)));
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sites_block_domain  ON sites(block_id, domain);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_apps_block_process ON apps(block_id, process_name);
 DROP INDEX IF EXISTS idx_sites_block_id;

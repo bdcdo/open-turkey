@@ -302,8 +302,9 @@ func NormalizeDomain(input string) string {
 
 	// Extract the host from a full URL. A URL without a host, such as
 	// "https://", or one that does not parse, such as "https://exa mple.com",
-	// names nothing to block.
-	if strings.Contains(s, "://") {
+	// names nothing to block. A "://" later in the input, as in
+	// "example.com/?next=https://x.com", does not start a URL.
+	if startsWithScheme(s) {
 		u, err := url.Parse(s)
 		if err != nil || u.Host == "" {
 			return ""
@@ -327,6 +328,24 @@ func NormalizeDomain(input string) string {
 	}
 
 	return s
+}
+
+// startsWithScheme reports whether the lowercase s starts with a URL scheme
+// followed by "://", for example "https://". A scheme is a letter followed by
+// letters, digits, "+", "-" or ".".
+func startsWithScheme(s string) bool {
+	end := strings.Index(s, "://")
+	if end <= 0 {
+		return false
+	}
+	for i, c := range s[:end] {
+		letter := c >= 'a' && c <= 'z'
+		other := c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'
+		if !letter && (i == 0 || !other) {
+			return false
+		}
+	}
+	return true
 }
 
 // Firefox policy management

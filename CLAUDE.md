@@ -83,18 +83,20 @@ processes. Keep each item below true, and keep a test for it in
 - [x] A block holds each site and app once. The unique indexes
   `idx_sites_block_domain` and `idx_apps_block_process` enforce it for every
   writer and serve the lookups by `block_id`. When one is missing, `OpenDB`
-  runs one transaction that deletes the repeated rows of older databases,
-  keeping the oldest, saves process names in lowercase, creates both indexes
-  and drops the older `idx_sites_block_id` and `idx_apps_block_id`. The process
-  layer compares names in lowercase, so this never changes what a block,
-  locked or not, blocks.
+  runs one transaction on older databases. It deletes blank sites and apps
+  and repeated rows, keeping the oldest, and saves process names trimmed and
+  in lowercase. It then creates both indexes and drops the older
+  `idx_sites_block_id` and `idx_apps_block_id`. The process layer compares
+  names in lowercase, so a block, locked or not, blocks the same things. The
+  migration never changes an activation or its lock.
 
 Known limits:
 
 - The migration lowercases stored process names with SQLite's `lower()`,
-  which changes only ASCII letters. A stored name with a non-ASCII capital
-  keeps it and still blocks the same process, but `remove-app` cannot remove
-  it.
+  which changes only ASCII letters, while `add-app` lowercases every letter.
+  A stored name with a non-ASCII capital keeps it and still blocks the same
+  process, but `remove-app` cannot remove it and `add-app` can save it a
+  second time in lowercase.
 
 - Reads that span several queries (`GetBlock`, `GetActiveBlocks`,
   `GetActiveEnforcement`) do not use a transaction, so a concurrent edit can
