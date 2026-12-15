@@ -120,22 +120,28 @@ CREATE TABLE IF NOT EXISTS active_blocks (
     activated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (block_id) REFERENCES blocks(id) ON DELETE CASCADE
 );
-
-CREATE INDEX IF NOT EXISTS idx_sites_block_id ON sites(block_id);
-CREATE INDEX IF NOT EXISTS idx_apps_block_id  ON apps(block_id);
 `
 
 // uniqueRules keeps each site and app once per block. Databases created before
 // the unique indexes may repeat a value within a block, which the indexes
-// would reject. Each DELETE keeps the oldest row of each repeated value, so
-// every block, locked or not, still holds and blocks the same values. Both
-// statements are idempotent, and openDB runs them only while an index is
-// missing.
+// would reject, and may hold process names with capitals. The process layer
+// compares names in lowercase, so it treats "Steam" and "steam" as one app.
+//
+// Each DELETE keeps the oldest row of each repeated value, comparing process
+// names in lowercase, and the UPDATE saves the remaining names in lowercase.
+// Every block, locked or not, therefore still blocks the same sites and apps.
+// The unique indexes start with block_id, so they also serve the lookups by
+// block that the older single-column indexes served, and those are dropped.
+// Every statement is idempotent, and openDB runs them only while a unique
+// index is missing.
 const uniqueRules = `
 DELETE FROM sites WHERE id NOT IN (SELECT MIN(id) FROM sites GROUP BY block_id, domain);
-DELETE FROM apps  WHERE id NOT IN (SELECT MIN(id) FROM apps  GROUP BY block_id, process_name);
+DELETE FROM apps  WHERE id NOT IN (SELECT MIN(id) FROM apps  GROUP BY block_id, lower(process_name));
+UPDATE apps SET process_name = lower(process_name) WHERE process_name != lower(process_name);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sites_block_domain  ON sites(block_id, domain);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_apps_block_process ON apps(block_id, process_name);
+DROP INDEX IF EXISTS idx_sites_block_id;
+DROP INDEX IF EXISTS idx_apps_block_id;
 `
 
 // Opening and closing the database

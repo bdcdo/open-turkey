@@ -32,7 +32,8 @@ Run `CGO_ENABLED=0 go build ./...` to build all packages and
 - The SQLite database in `internal/db/` uses WAL mode and stores data in
   `/var/lib/open-turkey/open-turkey.db`. See [Database access](#database-access).
 - `add-site`, `remove-site`, `add-app` and `remove-app` normalize their
-  arguments (domains with `NormalizeDomain`, process names by trimming spaces),
+  arguments (domains with `NormalizeDomain`, process names by trimming spaces
+  and lowercasing),
   drop repeats and reject an argument that is empty after normalization, such
   as `https://`, with an error that quotes it. No enforcement layer can block an
   empty value. `add-site` and `add-app` skip values the block already has and
@@ -81,12 +82,19 @@ processes. Keep each item below true, and keep a test for it in
   the counts and closes the database before it exits.
 - [x] A block holds each site and app once. The unique indexes
   `idx_sites_block_domain` and `idx_apps_block_process` enforce it for every
-  writer. When an index is missing, `OpenDB` deletes the repeated rows of
-  older databases, keeping the oldest, and creates both in one transaction.
-  This never changes what a block, locked or not, blocks. Process names
-  match exactly, so `Steam` and `steam` are two rows.
+  writer and serve the lookups by `block_id`. When one is missing, `OpenDB`
+  runs one transaction that deletes the repeated rows of older databases,
+  keeping the oldest, saves process names in lowercase, creates both indexes
+  and drops the older `idx_sites_block_id` and `idx_apps_block_id`. The process
+  layer compares names in lowercase, so this never changes what a block,
+  locked or not, blocks.
 
 Known limits:
+
+- The migration lowercases stored process names with SQLite's `lower()`,
+  which changes only ASCII letters. A stored name with a non-ASCII capital
+  keeps it and still blocks the same process, but `remove-app` cannot remove
+  it.
 
 - Reads that span several queries (`GetBlock`, `GetActiveBlocks`,
   `GetActiveEnforcement`) do not use a transaction, so a concurrent edit can

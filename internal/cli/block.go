@@ -97,10 +97,12 @@ func siteArgs(args []string) ([]string, error) {
 	return ruleArgs(args, "domain", blocker.NormalizeDomain)
 }
 
-// appArgs trims the spaces around process names, which no process name
-// matches.
+// appArgs saves process names in lowercase, as the process layer compares
+// them, without the spaces around them, which no process name has.
 func appArgs(args []string) ([]string, error) {
-	return ruleArgs(args, "process name", strings.TrimSpace)
+	return ruleArgs(args, "process name", func(name string) string {
+		return strings.ToLower(strings.TrimSpace(name))
+	})
 }
 
 // printAdded reports how many values an add command saved and lists those the

@@ -338,11 +338,15 @@ func TestNormalizeSiteDomainsSkipsLockedBlocks(t *testing.T) {
 func TestListBlocksStatusesAndActiveEnforcement(t *testing.T) {
 	d := newTestDB(t)
 
-	// Verify indexes exist on sites(block_id) and apps(block_id).
-	for _, idx := range []string{"idx_sites_block_id", "idx_apps_block_id"} {
-		var name string
-		if err := d.conn.QueryRow("SELECT name FROM sqlite_master WHERE type='index' AND name=?", idx).Scan(&name); err != nil {
-			t.Fatalf("expected index %s to exist: %v", idx, err)
+	// Lookups by block use the unique indexes, which start with block_id.
+	for table, idx := range map[string]string{"sites": "idx_sites_block_domain", "apps": "idx_apps_block_process"} {
+		var id, parent, notused int
+		var plan string
+		if err := d.conn.QueryRow("EXPLAIN QUERY PLAN SELECT * FROM "+table+" WHERE block_id = 1").Scan(&id, &parent, &notused, &plan); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(plan, idx) {
+			t.Errorf("lookup in %s by block_id: plan %q does not use %s", table, plan, idx)
 		}
 	}
 
@@ -429,9 +433,10 @@ func TestListBlocksStatusesAndActiveEnforcement(t *testing.T) {
 
 // TestOpenDBMergesDuplicateRules opens a database saved before the unique
 // indexes, in which a locked active block and an inactive block hold repeated
-// sites and apps. OpenDB keeps one row per value and block, leaves the
-// activation and its lock as they were, so the same sites and apps stay
-// blocked, and adds the unique indexes. Opening the database again changes
+// sites and apps, some differing only in case. OpenDB keeps one row per value
+// and block, with process names in lowercase, and leaves the activation and
+// its lock as they were, so the same sites and apps stay blocked. It swaps the
+// older indexes for the unique ones. Opening the database again changes
 // nothing.
 func TestOpenDBMergesDuplicateRules(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old.db")
@@ -439,17 +444,19 @@ func TestOpenDBMergesDuplicateRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Remove the unique indexes to get the schema of older databases.
+	// Swap the unique indexes for the indexes of older databases.
 	if _, err := d.conn.Exec(`
 		DROP INDEX idx_sites_block_domain;
 		DROP INDEX idx_apps_block_process;
+		CREATE INDEX idx_sites_block_id ON sites(block_id);
+		CREATE INDEX idx_apps_block_id  ON apps(block_id);
 		INSERT INTO blocks (id, name) VALUES (1, 'locked'), (2, 'open');
 		INSERT INTO sites (block_id, domain) VALUES
 			(1, 'a.com'), (1, 'a.com'), (1, 'b.com'), (1, 'a.com'),
 			(2, 'a.com'), (2, 'c.com'), (2, 'c.com');
 		INSERT INTO apps (block_id, process_name) VALUES
-			(1, 'discord'), (1, 'discord'),
-			(2, 'steam'), (2, 'Steam'), (2, 'steam');
+			(1, 'Discord'), (1, 'discord'), (1, 'DISCORD'),
+			(2, 'Steam'), (2, 'steam'), (2, 'Slack');
 		INSERT INTO active_blocks (block_id, locked, lock_chars) VALUES (1, 1, 300);
 	`); err != nil {
 		t.Fatal(err)
@@ -460,7 +467,7 @@ func TestOpenDBMergesDuplicateRules(t *testing.T) {
 
 	want := map[string]*BlockDetail{
 		"locked": {Sites: []string{"a.com", "b.com"}, Apps: []string{"discord"}, Active: true, ActivationID: 1, Locked: true, LockChars: 300},
-		"open":   {Sites: []string{"a.com", "c.com"}, Apps: []string{"Steam", "steam"}},
+		"open":   {Sites: []string{"a.com", "c.com"}, Apps: []string{"slack", "steam"}},
 	}
 	for open := 1; open <= 2; open++ {
 		d, err = OpenDB(path)
@@ -486,6 +493,16 @@ func TestOpenDBMergesDuplicateRules(t *testing.T) {
 		}
 		if !reflect.DeepEqual(domains, []string{"a.com", "b.com"}) || !reflect.DeepEqual(apps, []string{"discord"}) {
 			t.Errorf("open %d: enforcing %v and %v", open, domains, apps)
+		}
+		var indexes string
+		if err := d.conn.QueryRow(`
+			SELECT group_concat(name, ' ') FROM (
+				SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name)
+		`).Scan(&indexes); err != nil {
+			t.Fatal(err)
+		}
+		if want := "idx_apps_block_process idx_sites_block_domain"; indexes != want {
+			t.Errorf("open %d: indexes %q, want %q", open, indexes, want)
 		}
 		if open == 2 {
 			break

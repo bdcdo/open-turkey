@@ -25,15 +25,15 @@ func blockRules(t *testing.T, path, name string) (sites, apps []string) {
 }
 
 // TestAddSkipsRepeatedRules adds sites and apps that are already in the block,
-// repeated in one command or spelled differently before normalization. The
-// block keeps each value once.
+// repeated in one command or spelled differently before normalization, such
+// as process names in other cases. The block keeps each value once.
 func TestAddSkipsRepeatedRules(t *testing.T) {
 	path := useTestDB(t)
 	for _, args := range [][]string{
 		{"block", "add-site", "inactive", "example.com", "new.com", "new.com", "https://NEW.com/path"},
 		{"block", "add-site", "inactive", "new.com"},
-		{"block", "add-app", "inactive", "discord", "discord"},
-		{"block", "add-app", "inactive", "discord", " steam "},
+		{"block", "add-app", "inactive", "discord", "Discord"},
+		{"block", "add-app", "inactive", "DISCORD", " Steam "},
 	} {
 		if _, err := runCommand(t, "", args...); err != nil {
 			t.Fatalf("%v: %v", args, err)
@@ -51,7 +51,7 @@ func TestAddSkipsRepeatedRules(t *testing.T) {
 	if _, err := runCommand(t, "", "block", "remove-site", "inactive", "new.com", "https://new.com"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runCommand(t, "", "block", "remove-app", "inactive", "steam", "steam"); err != nil {
+	if _, err := runCommand(t, "", "block", "remove-app", "inactive", "steam", "STEAM"); err != nil {
 		t.Fatal(err)
 	}
 	sites, apps = blockRules(t, path, "inactive")
