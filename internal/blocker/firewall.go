@@ -50,6 +50,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/brunodcdo/open-turkey/internal/rules"
 )
 
 // chainName identifies our custom chain so anyone inspecting iptables can tell
@@ -280,7 +282,7 @@ func resolveDomainsIPv4(domains []string) []string {
 	uniqueDomains := make([]string, 0, len(domains))
 
 	for _, d := range domains {
-		d = NormalizeDomain(d)
+		d = rules.NormalizeDomain(d)
 		if d == "" {
 			continue
 		}

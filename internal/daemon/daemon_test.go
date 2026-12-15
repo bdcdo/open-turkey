@@ -93,10 +93,10 @@ func TestEnforcerAppliesFirewallBeforeHostsAndCleansOnDeactivate(t *testing.T) {
 	if err := database.CreateBlock("social"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := database.AddSites("social", []string{"example.com", "reddit.com"}); err != nil {
+	if _, _, _, err := database.AddSites("social", []string{"example.com", "reddit.com"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := database.AddApps("social", []string{"discord"}); err != nil {
+	if _, _, _, err := database.AddApps("social", []string{"discord"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.ActivateBlock("social", false, 0); err != nil {

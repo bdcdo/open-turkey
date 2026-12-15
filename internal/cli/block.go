@@ -21,7 +21,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/brunodcdo/open-turkey/internal/blocker"
 	"github.com/brunodcdo/open-turkey/internal/db"
 	"github.com/brunodcdo/open-turkey/internal/lock"
 	"github.com/spf13/cobra"
@@ -71,48 +70,18 @@ func editBlock(edit func(*db.DB) (active bool, err error)) error {
 	return nil
 }
 
-// ruleArgs turns the site or app arguments of an edit into the values to
-// save or remove. It applies normalize to each argument and drops repeats, so
-// a value given twice is added or removed once. It rejects an argument that
-// is blank after normalization, such as "https://", because no enforcement
-// layer could block it. The error names that argument.
-func ruleArgs(args []string, kind string, normalize func(string) string) ([]string, error) {
-	values := make([]string, 0, len(args))
-	seen := make(map[string]bool, len(args))
-	for _, arg := range args {
-		value := normalize(arg)
-		if value == "" {
-			return nil, fmt.Errorf("invalid %s %q: it names nothing to block", kind, arg)
-		}
-		if !seen[value] {
-			seen[value] = true
-			values = append(values, value)
-		}
-	}
-	return values, nil
-}
-
-// siteArgs normalizes domains to the format the database stores.
-func siteArgs(args []string) ([]string, error) {
-	return ruleArgs(args, "domain", blocker.NormalizeDomain)
-}
-
-// appArgs normalizes process names to the form the process layer compares.
-func appArgs(args []string) ([]string, error) {
-	return ruleArgs(args, "process name", blocker.NormalizeProcessName)
-}
-
 // addRules saves values with add, then reports how many it saved and lists
 // those the block already had. kind names the values in the report.
-func addRules(block, kind string, values []string, add func(*db.DB) ([]string, bool, error)) error {
+func addRules(block, kind string, add func(*db.DB) (int, []string, bool, error)) error {
+	var added int
 	var existing []string
 	if err := editBlock(func(d *db.DB) (active bool, err error) {
-		existing, active, err = add(d)
+		added, existing, active, err = add(d)
 		return active, err
 	}); err != nil {
 		return err
 	}
-	fmt.Printf("%s added to block '%s': %d.\n", kind, block, len(values)-len(existing))
+	fmt.Printf("%s added to block '%s': %d.\n", kind, block, added)
 	if len(existing) > 0 {
 		fmt.Printf("Already in the block: %s.\n", strings.Join(existing, ", "))
 	}
@@ -178,11 +147,7 @@ var blockAddSiteCmd = &cobra.Command{
 		// The first argument names the block, and the slice args[1:] holds the
 		// domains.
 		name := args[0]
-		domains, err := siteArgs(args[1:])
-		if err != nil {
-			return err
-		}
-		return addRules(name, "Sites", domains, func(d *db.DB) ([]string, bool, error) { return d.AddSites(name, domains) })
+		return addRules(name, "Sites", func(d *db.DB) (int, []string, bool, error) { return d.AddSites(name, args[1:]) })
 	},
 }
 
@@ -197,13 +162,7 @@ var blockRemoveSiteCmd = &cobra.Command{
 	Args:  cobra.MinimumNArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-		// Normalize each domain to match the stored value.
-		domains, err := siteArgs(args[1:])
-		if err != nil {
-			return err
-		}
-
-		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveSites(name, domains) }); err != nil {
+		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveSites(name, args[1:]) }); err != nil {
 			return err
 		}
 
@@ -226,11 +185,7 @@ var blockAddAppCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 		// Process names to block, for example "discord" and "telegram".
-		processNames, err := appArgs(args[1:])
-		if err != nil {
-			return err
-		}
-		return addRules(name, "Apps", processNames, func(d *db.DB) ([]string, bool, error) { return d.AddApps(name, processNames) })
+		return addRules(name, "Apps", func(d *db.DB) (int, []string, bool, error) { return d.AddApps(name, args[1:]) })
 	},
 }
 
@@ -245,12 +200,7 @@ var blockRemoveAppCmd = &cobra.Command{
 	Args:  cobra.MinimumNArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-		processNames, err := appArgs(args[1:])
-		if err != nil {
-			return err
-		}
-
-		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveApps(name, processNames) }); err != nil {
+		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveApps(name, args[1:]) }); err != nil {
 			return err
 		}
 

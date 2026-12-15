@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/brunodcdo/open-turkey/internal/lock"
+	"github.com/brunodcdo/open-turkey/internal/rules"
 
 	// Import the pure Go SQLite driver for its side effect. The blank identifier
 	// is the conventional way to let a package register its SQL driver without
@@ -79,7 +80,7 @@ type ActiveBlockDetail struct {
 
 // Database schema
 
-// migrations defines the tables in a single SQL string.
+// schema defines the tables in a single SQL string.
 //
 // The central blocks table requires a unique name to prevent duplicates. The
 // sites and apps tables associate domains and process names with a block. ON
@@ -91,7 +92,7 @@ type ActiveBlockDetail struct {
 // prevents duplicate activations. Rows are inserted and deleted but never
 // updated, and AUTOINCREMENT never reuses an id, so an id names exactly one
 // activation and its lock.
-const migrations = `
+const schema = `
 CREATE TABLE IF NOT EXISTS blocks (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     name       TEXT UNIQUE NOT NULL,
@@ -122,31 +123,26 @@ CREATE TABLE IF NOT EXISTS active_blocks (
 );
 `
 
-// uniqueRules keeps each site and app once per block. Databases created before
-// the unique indexes may repeat a value within a block, which the indexes
-// would reject, and may hold process names with capitals. The process layer
-// compares names in lowercase, so it treats "Steam" and "steam" as one app.
+// schemaVersion is the version that migrate brings a database to. SQLite keeps
+// it in the file header as user_version, which starts at 0 in a new file and
+// in every database saved before this versioning.
 //
-// The migration saves process names as blocker.NormalizeProcessName does,
-// deletes the blank sites and apps that older versions saved and that the
-// remove commands now reject, and keeps the oldest row of each repeated value.
-// Every layer skips or normalizes these values the same way, so a block,
-// locked or not, still blocks the same sites and apps. The activation and lock
-// of a block are never changed, even if it is left empty.
-// The unique indexes start with block_id, so they also serve the lookups by
-// block that the older single-column indexes served, and those are dropped.
-// Every statement is idempotent, and openDB runs them only while a unique
-// index is missing.
+// Version 1 holds every site and app once per block, in the form that
+// rules.NormalizeDomain or rules.NormalizeProcessName gives, under the unique
+// indexes idx_sites_block_domain and idx_apps_block_process.
+const schemaVersion = 1
+
+// uniqueRules finishes version 1 once every value is normalized. It deletes the
+// values that name nothing to block, keeps the oldest row of each repeated
+// value and creates the unique indexes. They start with block_id, so they also
+// serve the lookups by block that the older single-column indexes served.
 const uniqueRules = `
-UPDATE apps SET process_name = lower(trim(process_name, ' ' || char(9, 10, 13)));
+DELETE FROM sites WHERE domain = '';
 DELETE FROM apps  WHERE process_name = '';
-DELETE FROM sites WHERE trim(domain, ' ' || char(9, 10, 13)) = '';
 DELETE FROM sites WHERE id NOT IN (SELECT MIN(id) FROM sites GROUP BY block_id, domain);
 DELETE FROM apps  WHERE id NOT IN (SELECT MIN(id) FROM apps  GROUP BY block_id, process_name);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sites_block_domain  ON sites(block_id, domain);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_apps_block_process ON apps(block_id, process_name);
-DROP INDEX IF EXISTS idx_sites_block_id;
-DROP INDEX IF EXISTS idx_apps_block_id;
+CREATE UNIQUE INDEX idx_sites_block_domain  ON sites(block_id, domain);
+CREATE UNIQUE INDEX idx_apps_block_process ON apps(block_id, process_name);
 `
 
 // Opening and closing the database
@@ -157,8 +153,9 @@ DROP INDEX IF EXISTS idx_apps_block_id;
 // keeps a stuck writer from hanging a command or the daemon forever.
 const defaultBusyTimeout = 5 * time.Second
 
-// OpenDB opens or creates a SQLite database at the given path and creates any
-// missing tables. It waits up to defaultBusyTimeout for other writers.
+// OpenDB opens or creates a SQLite database at the given path, creates any
+// missing tables and migrates a database saved by an older version. It waits
+// up to defaultBusyTimeout for other writers.
 func OpenDB(dbPath string) (*DB, error) {
 	return openDB(dbPath, defaultBusyTimeout)
 }
@@ -198,14 +195,14 @@ func openDB(dbPath string, busyTimeout time.Duration) (*DB, error) {
 		return nil, fmt.Errorf("could not connect to the database: %w", err)
 	}
 
-	// IF NOT EXISTS makes it safe to run the migrations every time we open the
+	// IF NOT EXISTS makes it safe to create the tables every time we open the
 	// database.
-	if _, err := conn.Exec(migrations); err != nil {
+	if _, err := conn.Exec(schema); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("could not create database tables: %w", err)
 	}
 
-	if err := addUniqueRules(conn); err != nil {
+	if err := migrate(conn); err != nil {
 		conn.Close()
 		return nil, err
 	}
@@ -213,18 +210,24 @@ func openDB(dbPath string, busyTimeout time.Duration) (*DB, error) {
 	return &DB{conn: conn}, nil
 }
 
-// addUniqueRules runs uniqueRules in one transaction when an index is missing,
-// so opening a migrated database never waits for the write lock.
-func addUniqueRules(conn *sql.DB) error {
-	var indexes int
-	if err := conn.QueryRow(`
-		SELECT COUNT(*) FROM sqlite_master
-		WHERE type = 'index' AND name IN ('idx_sites_block_domain', 'idx_apps_block_process')
-	`).Scan(&indexes); err != nil {
-		return fmt.Errorf("could not check the unique indexes: %w", err)
-	}
-	if indexes == 2 {
-		return nil
+// migrate brings a database below schemaVersion up to it in one transaction.
+// Reading user_version takes no lock, so opening a migrated database only
+// reads and never waits for another writer. The version is read again inside
+// the transaction, in case another process migrated the file in between.
+//
+// Every enforcement layer normalizes each value again with the same rules
+// functions and skips a blank one, so with these functions every block, locked
+// or not, blocks the same sites and apps before and after the migration. Only
+// values that the older rules turned into hosts no layer could block, such as
+// "2001:db8:", are deleted. It never changes an activation or its lock, even
+// when a block is left empty.
+//
+// user_version is not a connection setting, which openDB passes in the
+// connection string. SQLite stores it in the file header, so setting it inside
+// the transaction saves it with the migrated rows or rolls back with them.
+func migrate(conn *sql.DB) error {
+	if version, err := userVersion(conn.QueryRow); err != nil || version >= schemaVersion {
+		return err
 	}
 
 	tx, err := conn.Begin()
@@ -232,11 +235,80 @@ func addUniqueRules(conn *sql.DB) error {
 		return fmt.Errorf("could not start transaction: %w", err)
 	}
 	defer tx.Rollback()
+	if version, err := userVersion(tx.QueryRow); err != nil || version >= schemaVersion {
+		return err
+	}
+	// Normalizing can make a value repeat another row of its block until the
+	// repeats are deleted, so the unique indexes are created again afterwards.
+	// The unique indexes replace the single-column ones of older databases.
+	if _, err := tx.Exec(`
+		DROP INDEX IF EXISTS idx_sites_block_domain;
+		DROP INDEX IF EXISTS idx_apps_block_process;
+		DROP INDEX IF EXISTS idx_sites_block_id;
+		DROP INDEX IF EXISTS idx_apps_block_id;
+	`); err != nil {
+		return fmt.Errorf("could not drop the indexes: %w", err)
+	}
+	if err := normalizeColumn(tx, "sites", "domain", rules.NormalizeDomain); err != nil {
+		return err
+	}
+	if err := normalizeColumn(tx, "apps", "process_name", rules.NormalizeProcessName); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(uniqueRules); err != nil {
 		return fmt.Errorf("could not merge repeated sites and apps: %w", err)
 	}
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+		return fmt.Errorf("could not save the database version: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("could not save the merged sites and apps: %w", err)
+		return fmt.Errorf("could not save the migrated sites and apps: %w", err)
+	}
+	return nil
+}
+
+// userVersion reads the schema version with queryRow, which is the QueryRow of
+// the connection pool or of a transaction.
+func userVersion(queryRow func(string, ...any) *sql.Row) (int, error) {
+	var version int
+	if err := queryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return 0, fmt.Errorf("could not read the database version: %w", err)
+	}
+	return version, nil
+}
+
+// normalizeColumn saves each value of column in table as normalize(value). It
+// reads every row before writing, so no statement runs while the query over
+// the same table is still open.
+func normalizeColumn(tx *sql.Tx, table, column string, normalize func(string) string) error {
+	rows, err := tx.Query(fmt.Sprintf("SELECT id, %s FROM %s", column, table))
+	if err != nil {
+		return fmt.Errorf("could not read %s: %w", table, err)
+	}
+	type row struct {
+		id    int
+		value string
+	}
+	var changed []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.value); err != nil {
+			rows.Close()
+			return fmt.Errorf("could not read %s: %w", table, err)
+		}
+		if normalized := normalize(r.value); normalized != r.value {
+			changed = append(changed, row{r.id, normalized})
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("could not read %s: %w", table, err)
+	}
+
+	for _, r := range changed {
+		if _, err := tx.Exec(fmt.Sprintf("UPDATE %s SET %s = ? WHERE id = ?", table, column), r.value, r.id); err != nil {
+			return fmt.Errorf("could not normalize %s: %w", table, err)
+		}
 	}
 	return nil
 }
@@ -293,26 +365,51 @@ func editableBlockID(tx *sql.Tx, name string) (id int, active bool, err error) {
 // third insert fails, for example, the first two roll back as well. This keeps
 // the list consistent. A domain the block already has is skipped and returned
 // in existing, because the unique index keeps one row per domain and block.
+// It returns how many domains it added.
+//
+// The edits save and remove each value as rules.NormalizeDomain or
+// rules.NormalizeProcessName gives it, so every writer stores the form the
+// unique indexes compare. See normalizeAll.
 //
 // AddSites, AddApps, RemoveSites and RemoveApps report whether the block was
 // active when the edit was saved, so the caller knows to refresh enforcement.
-func (d *DB) AddSites(blockName string, domains []string) (existing []string, active bool, err error) {
-	return d.addRules(blockName, domains, "domain",
-		"INSERT INTO sites (block_id, domain) VALUES (?, ?) ON CONFLICT (block_id, domain) DO NOTHING")
+func (d *DB) AddSites(blockName string, domains []string) (added int, existing []string, active bool, err error) {
+	return d.addRules(blockName, domains, siteRules)
 }
 
 // AddApps adds process names to an existing block, like AddSites.
-func (d *DB) AddApps(blockName string, processNames []string) (existing []string, active bool, err error) {
-	return d.addRules(blockName, processNames, "process",
-		"INSERT INTO apps (block_id, process_name) VALUES (?, ?) ON CONFLICT (block_id, process_name) DO NOTHING")
+func (d *DB) AddApps(blockName string, processNames []string) (added int, existing []string, active bool, err error) {
+	return d.addRules(blockName, processNames, appRules)
 }
 
-// addRules runs insert, which skips a value the block already has, for each
-// value in one transaction and returns the skipped values.
-func (d *DB) addRules(blockName string, values []string, kind, insert string) (existing []string, active bool, err error) {
+// ruleKind holds what the edits need to know about sites or apps. name labels
+// the values in errors.
+type ruleKind struct {
+	name      string
+	normalize func(string) string
+	// insert skips a value the block already has.
+	insert, remove string
+}
+
+var (
+	siteRules = ruleKind{"domain", rules.NormalizeDomain,
+		"INSERT INTO sites (block_id, domain) VALUES (?, ?) ON CONFLICT (block_id, domain) DO NOTHING",
+		"DELETE FROM sites WHERE block_id = ? AND domain = ?"}
+	appRules = ruleKind{"process name", rules.NormalizeProcessName,
+		"INSERT INTO apps (block_id, process_name) VALUES (?, ?) ON CONFLICT (block_id, process_name) DO NOTHING",
+		"DELETE FROM apps WHERE block_id = ? AND process_name = ?"}
+)
+
+// addRules inserts each normalized value in one transaction and returns how
+// many it added and which the block already had.
+func (d *DB) addRules(blockName string, values []string, kind ruleKind) (added int, existing []string, active bool, err error) {
+	values, err = normalizeAll(values, kind.name, kind.normalize)
+	if err != nil {
+		return 0, nil, false, err
+	}
 	tx, err := d.conn.Begin()
 	if err != nil {
-		return nil, false, fmt.Errorf("could not start transaction: %w", err)
+		return 0, nil, false, fmt.Errorf("could not start transaction: %w", err)
 	}
 	// A deferred rollback is safe after a successful commit because it has no
 	// further effect.
@@ -320,21 +417,21 @@ func (d *DB) addRules(blockName string, values []string, kind, insert string) (e
 
 	blockID, active, err := editableBlockID(tx, blockName)
 	if err != nil {
-		return nil, false, err
+		return 0, nil, false, err
 	}
 
 	// Prepare the statement once and reuse it for each value to avoid preparing
 	// a separate INSERT for every row.
-	stmt, err := tx.Prepare(insert)
+	stmt, err := tx.Prepare(kind.insert)
 	if err != nil {
-		return nil, false, fmt.Errorf("could not prepare %s insertion: %w", kind, err)
+		return 0, nil, false, fmt.Errorf("could not prepare %s insertion: %w", kind.name, err)
 	}
 	defer stmt.Close()
 
 	for _, value := range values {
 		inserted, err := rowsChanged(stmt.Exec(blockID, value))
 		if err != nil {
-			return nil, false, fmt.Errorf("could not add %s '%s' to block '%s': %w", kind, value, blockName, err)
+			return 0, nil, false, fmt.Errorf("could not add %s '%s' to block '%s': %w", kind.name, value, blockName, err)
 		}
 		if inserted == 0 {
 			existing = append(existing, value)
@@ -342,10 +439,30 @@ func (d *DB) addRules(blockName string, values []string, kind, insert string) (e
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, false, fmt.Errorf("could not save the edit of block '%s': %w", blockName, err)
+		return 0, nil, false, fmt.Errorf("could not save the edit of block '%s': %w", blockName, err)
 	}
 
-	return existing, active, nil
+	return len(values) - len(existing), existing, active, nil
+}
+
+// normalizeAll applies normalize to each value and drops repeats, so a value
+// given twice is added or removed once. It rejects a value that is blank after
+// normalization, such as "https://", because no enforcement layer could block
+// it. The error quotes that value as given.
+func normalizeAll(values []string, kind string, normalize func(string) string) ([]string, error) {
+	normalized := make([]string, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		n := normalize(value)
+		if n == "" {
+			return nil, fmt.Errorf("invalid %s %q: it names nothing to block", kind, value)
+		}
+		if !seen[n] {
+			seen[n] = true
+			normalized = append(normalized, n)
+		}
+	}
+	return normalized, nil
 }
 
 // rowsChanged returns how many rows the statement whose result it receives
@@ -361,17 +478,21 @@ func rowsChanged(result sql.Result, err error) (int64, error) {
 // missing, the operation returns an error and rolls back the batch. An active
 // block left with no sites or apps is deactivated in the same transaction.
 func (d *DB) RemoveSites(blockName string, domains []string) (active bool, err error) {
-	return d.removeRules(blockName, domains, "domain", "DELETE FROM sites WHERE block_id = ? AND domain = ?")
+	return d.removeRules(blockName, domains, siteRules)
 }
 
 // RemoveApps removes process names from an existing block, like RemoveSites.
 func (d *DB) RemoveApps(blockName string, processNames []string) (active bool, err error) {
-	return d.removeRules(blockName, processNames, "process", "DELETE FROM apps WHERE block_id = ? AND process_name = ?")
+	return d.removeRules(blockName, processNames, appRules)
 }
 
-// removeRules runs remove for each value in one transaction and fails if a
+// removeRules deletes each normalized value in one transaction and fails if a
 // value is not in the block.
-func (d *DB) removeRules(blockName string, values []string, kind, remove string) (active bool, err error) {
+func (d *DB) removeRules(blockName string, values []string, kind ruleKind) (active bool, err error) {
+	values, err = normalizeAll(values, kind.name, kind.normalize)
+	if err != nil {
+		return false, err
+	}
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return false, fmt.Errorf("could not start transaction: %w", err)
@@ -383,19 +504,19 @@ func (d *DB) removeRules(blockName string, values []string, kind, remove string)
 		return false, err
 	}
 
-	stmt, err := tx.Prepare(remove)
+	stmt, err := tx.Prepare(kind.remove)
 	if err != nil {
-		return false, fmt.Errorf("could not prepare %s removal: %w", kind, err)
+		return false, fmt.Errorf("could not prepare %s removal: %w", kind.name, err)
 	}
 	defer stmt.Close()
 
 	for _, value := range values {
 		removed, err := rowsChanged(stmt.Exec(blockID, value))
 		if err != nil {
-			return false, fmt.Errorf("could not remove %s '%s' from block '%s': %w", kind, value, blockName, err)
+			return false, fmt.Errorf("could not remove %s '%s' from block '%s': %w", kind.name, value, blockName, err)
 		}
 		if removed == 0 {
-			return false, fmt.Errorf("%s '%s' was not found in block '%s'", kind, value, blockName)
+			return false, fmt.Errorf("%s '%s' was not found in block '%s'", kind.name, value, blockName)
 		}
 	}
 
@@ -841,125 +962,6 @@ func (d *DB) GetAllBlockedApps() ([]string, error) {
 	}
 
 	return apps, nil
-}
-
-// Data maintenance
-
-// SiteNormalization reports what NormalizeSiteDomains changed.
-type SiteNormalization struct {
-	// Updated counts the sites saved again with their normalized domain.
-	Updated int
-	// Merged counts the sites deleted because their block already had the
-	// normalized domain. The block still blocks that domain.
-	Merged int
-	// Invalid lists the sites deleted because their domain names no host, so
-	// no enforcement layer blocked them.
-	Invalid []Site
-	// Stopped lists the active blocks deactivated because deleting their
-	// invalid sites left them with no sites or apps.
-	Stopped []string
-	// Skipped lists the locked blocks whose sites were left as saved.
-	Skipped []string
-}
-
-// Site names a site row by its block and stored domain.
-type Site struct {
-	Block, Domain string
-}
-
-// NormalizeSiteDomains saves every stored domain as normalize(domain) in one
-// transaction, so it checks each lock in the same transaction as the writes.
-// The unique index keeps one row per domain and block, so a site whose
-// normalized domain is already in its block is deleted instead. A site whose
-// domain normalizes to "" is deleted as well, and an active block that this
-// leaves empty is deactivated, as RemoveSites does. A locked block cannot be
-// edited, so its sites keep their domains and its name is reported once in
-// Skipped, in name order. The lock test matches editableBlockID.
-func (d *DB) NormalizeSiteDomains(normalize func(string) string) (SiteNormalization, error) {
-	var report SiteNormalization
-	tx, err := d.conn.Begin()
-	if err != nil {
-		return report, fmt.Errorf("could not start transaction: %w", err)
-	}
-	defer tx.Rollback()
-
-	type site struct {
-		Site
-		id, blockID int
-		locked      bool
-	}
-	rows, err := tx.Query(`
-		SELECT s.id, b.id, s.domain, b.name, COALESCE(ab.locked, 0)
-		FROM sites s
-		JOIN blocks b ON b.id = s.block_id
-		LEFT JOIN active_blocks ab ON ab.block_id = b.id
-		ORDER BY b.name, s.id
-	`)
-	if err != nil {
-		return report, fmt.Errorf("could not retrieve sites: %w", err)
-	}
-	// Read every row before writing, so no statement runs while the query that
-	// selects the same table is still open.
-	var sites []site
-	for rows.Next() {
-		var s site
-		if err := rows.Scan(&s.id, &s.blockID, &s.Domain, &s.Block, &s.locked); err != nil {
-			rows.Close()
-			return report, fmt.Errorf("could not read site: %w", err)
-		}
-		sites = append(sites, s)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return report, fmt.Errorf("could not iterate over sites: %w", err)
-	}
-
-	for _, s := range sites {
-		normalized := normalize(s.Domain)
-		if normalized == s.Domain && normalized != "" {
-			continue
-		}
-		if s.locked {
-			if n := len(report.Skipped); n == 0 || report.Skipped[n-1] != s.Block {
-				report.Skipped = append(report.Skipped, s.Block)
-			}
-			continue
-		}
-
-		if normalized != "" {
-			// The update skips a domain the block already has. The site then
-			// repeats that domain and is deleted below.
-			updated, err := rowsChanged(tx.Exec("UPDATE OR IGNORE sites SET domain = ? WHERE id = ?", normalized, s.id))
-			if err != nil {
-				return report, fmt.Errorf("could not update site '%s' in block '%s': %w", s.Domain, s.Block, err)
-			}
-			if updated > 0 {
-				report.Updated++
-				continue
-			}
-		}
-
-		if _, err := tx.Exec("DELETE FROM sites WHERE id = ?", s.id); err != nil {
-			return report, fmt.Errorf("could not remove site '%s' from block '%s': %w", s.Domain, s.Block, err)
-		}
-		if normalized != "" {
-			report.Merged++
-			continue
-		}
-		report.Invalid = append(report.Invalid, s.Site)
-		stopped, err := deactivateIfEmpty(tx, s.blockID)
-		if err != nil {
-			return report, err
-		}
-		if stopped {
-			report.Stopped = append(report.Stopped, s.Block)
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return report, fmt.Errorf("could not save normalized domains: %w", err)
-	}
-	return report, nil
 }
 
 // Private helpers

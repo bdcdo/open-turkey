@@ -33,6 +33,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/brunodcdo/open-turkey/internal/rules"
 )
 
 // hostsPath points to the standard Unix and Linux hosts file used by the local
@@ -92,7 +94,7 @@ func ApplyHosts(domains []string) error {
 
 	for _, domain := range domains {
 		// Normalize inputs such as "https://example.com/" and "example.com/".
-		domain = NormalizeDomain(domain)
+		domain = rules.NormalizeDomain(domain)
 		if domain == "" {
 			continue
 		}
@@ -194,7 +196,7 @@ func IsHostsApplied(domains []string) bool {
 
 	// Check 3. Look for every expected domain.
 	for _, domain := range domains {
-		domain = NormalizeDomain(domain)
+		domain = rules.NormalizeDomain(domain)
 		if domain == "" {
 			continue
 		}
